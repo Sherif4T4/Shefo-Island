@@ -1,0 +1,1259 @@
+from __future__ import annotations
+import ctypes
+import ctypes.wintypes as wt
+import datetime
+import math
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+from .config import AppConfig, POSITIONS, THEMES, get_theme
+from .telemetry import MediaState, SystemTelemetry, WeatherData, format_bytes, format_speed
+
+
+# ---------- Native GDI+ & GDI32 bindings (100% signed Windows OS DLLs) ----------
+gdiplus = ctypes.WinDLL("gdiplus")
+gdi32 = ctypes.WinDLL("gdi32")
+user32 = ctypes.WinDLL("user32")
+
+
+class GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [
+        ("GdiplusVersion", ctypes.c_uint32),
+        ("DebugEventCallback", ctypes.c_void_p),
+        ("SuppressBackgroundThread", wt.BOOL),
+        ("SuppressExternalCodecs", wt.BOOL),
+    ]
+
+
+class RectF(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_float), ("Y", ctypes.c_float), ("Width", ctypes.c_float), ("Height", ctypes.c_float)]
+
+
+class PointF(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_float), ("Y", ctypes.c_float)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG),
+        ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+        ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG),
+        ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+
+# Explicit 64-bit safe prototypes
+gdiplus.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(GdiplusStartupInput), ctypes.c_void_p]
+gdiplus.GdiplusShutdown.argtypes = [ctypes.c_void_p]
+gdiplus.GdipCreateFromHDC.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipDeleteGraphics.argtypes = [ctypes.c_void_p]
+gdiplus.GdipGraphicsClear.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+gdiplus.GdipSetSmoothingMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipSetTextRenderingHint.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipSetPixelOffsetMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipScaleWorldTransform.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int]
+gdiplus.GdipSetClipPath.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipResetClip.argtypes = [ctypes.c_void_p]
+
+gdiplus.GdipCreateSolidFill.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipSetSolidFillColor.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+gdiplus.GdipDeleteBrush.argtypes = [ctypes.c_void_p]
+gdiplus.GdipCreateLineBrush.argtypes = [ctypes.POINTER(PointF), ctypes.POINTER(PointF), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipCreatePen1.argtypes = [ctypes.c_uint32, ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipSetPenStartCap.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipSetPenEndCap.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipSetPenLineJoin.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipDeletePen.argtypes = [ctypes.c_void_p]
+
+gdiplus.GdipCreatePath.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipDeletePath.argtypes = [ctypes.c_void_p]
+gdiplus.GdipAddPathArc.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+gdiplus.GdipAddPathLine.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+gdiplus.GdipClosePathFigure.argtypes = [ctypes.c_void_p]
+gdiplus.GdipFillPath.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+gdiplus.GdipDrawPath.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+
+gdiplus.GdipFillEllipse.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+gdiplus.GdipDrawEllipse.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+gdiplus.GdipDrawArc.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+gdiplus.GdipDrawLine.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+gdiplus.GdipFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+
+gdiplus.GdipCreateFontFamilyFromName.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipDeleteFontFamily.argtypes = [ctypes.c_void_p]
+gdiplus.GdipCreateFont.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipDeleteFont.argtypes = [ctypes.c_void_p]
+gdiplus.GdipCreateStringFormat.argtypes = [ctypes.c_int, ctypes.c_uint16, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipDeleteStringFormat.argtypes = [ctypes.c_void_p]
+gdiplus.GdipSetStringFormatAlign.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipSetStringFormatLineAlign.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipSetStringFormatTrimming.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipSetStringFormatFlags.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipDrawString.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(RectF), ctypes.c_void_p, ctypes.c_void_p]
+
+gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wt.UINT, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wt.DWORD]
+gdi32.CreateDIBSection.restype = ctypes.c_void_p
+gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+gdi32.SelectObject.restype = ctypes.c_void_p
+gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+user32.GetDC.argtypes = [ctypes.c_void_p]
+user32.GetDC.restype = ctypes.c_void_p
+user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.UpdateLayeredWindow.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
+    ctypes.c_void_p, ctypes.POINTER(wt.POINT), wt.COLORREF, ctypes.POINTER(BLENDFUNCTION), wt.DWORD
+]
+user32.UpdateLayeredWindow.restype = wt.BOOL
+
+
+# ---------- Spring Physics ----------
+class SpringVal:
+    def __init__(self, initial: float = 0.0) -> None:
+        self.cur = initial
+        self.vel = 0.0
+        self.target = initial
+
+    def reset(self, v: float) -> None:
+        self.cur = self.target = v
+        self.vel = 0.0
+
+    def step(self, dt: float, stiffness: float = 310.0, damping: float = 25.0) -> bool:
+        force = (self.target - self.cur) * stiffness - self.vel * damping
+        self.vel += force * dt
+        self.cur += self.vel * dt
+        if abs(self.target - self.cur) < 0.14 and abs(self.vel) < 0.30:
+            self.cur = self.target
+            self.vel = 0.0
+            return False
+        return True
+
+
+# ---------- Render State & Hit Testing ----------
+@dataclass
+class HitRegion:
+    x: float
+    y: float
+    w: float
+    h: float
+    hit_id: str
+    index: int = 0
+
+
+@dataclass
+class ToastState:
+    kind: str = ""          # volume | wifi_on | wifi_off | battery | lock | timer_done | clip | shelf
+    title: str = ""
+    value_text: str = ""
+    progress: float = -1.0  # 0..1 when progress bar shown
+    accent: int = 0xFF38BDF8
+
+
+@dataclass
+class TimerState:
+    total_sec: int = 0
+    remaining_sec: int = 0
+    running: bool = False
+    focus_mode: bool = False
+    on_break: bool = False
+
+
+@dataclass
+class RenderState:
+    mode: str = "idle"      # idle | compact | toast | peek | expanded
+    tab: int = 0            # 0=Media 1=Apps 2=Shelf 3=Timer 4=System 5=Settings
+    pinned: bool = False
+    apps_edit: bool = False
+    idle_slide: int = 0     # 0=clock/wx, 1=wifi activity, 2=cpu/ram
+    anim_time: float = 0.0
+
+    pill_w: float = 266.0
+    pill_h: float = 34.0
+    pill_r: float = 17.0
+    pill_top: float = 6.0
+    dock_to_top: bool = False
+    position: str = "top_center"
+
+    hover_id: str = ""
+    hover_index: int = -1
+
+    cfg: Optional[AppConfig] = None
+    sys: Optional[SystemTelemetry] = None
+    media: Optional[MediaState] = None
+    weather: Optional[WeatherData] = None
+    toast: Optional[ToastState] = None
+    timer: Optional[TimerState] = None
+    clips: List[str] = field(default_factory=list)
+    volume_pct: float = 50.0
+    muted: bool = False
+
+
+def _with_alpha(argb: int, alpha_mul: float) -> int:
+    a = int(((argb >> 24) & 0xFF) * max(0.0, min(1.0, alpha_mul)))
+    return (a << 24) | (argb & 0x00FFFFFF)
+
+
+class UiRenderer:
+    CANVAS_W = 640.0
+    CANVAS_H = 304.0
+
+    def __init__(self) -> None:
+        self._token = ctypes.c_void_p()
+        self._mem_dc = ctypes.c_void_p()
+        self._dib = ctypes.c_void_p()
+        self._old_bmp = ctypes.c_void_p()
+        self._surf_w = 0
+        self._surf_h = 0
+        self._dpi_scale = 1.0
+
+        self._family = ctypes.c_void_p()
+        self._fonts: Dict[str, ctypes.c_void_p] = {}
+        self._fmts: Dict[str, ctypes.c_void_p] = {}
+        self._solid_brush = ctypes.c_void_p()
+
+        self._hits: List[HitRegion] = []
+        self._last_pill = (0.0, 0.0, 0.0, 0.0)
+
+    def init(self, dpi_scale: float) -> bool:
+        self._dpi_scale = max(1.0, dpi_scale)
+        si = GdiplusStartupInput(1, None, False, False)
+        if gdiplus.GdiplusStartup(ctypes.byref(self._token), ctypes.byref(si), None) != 0:
+            return False
+
+        # Font family: Segoe UI Variable Text -> fallback Segoe UI
+        if gdiplus.GdipCreateFontFamilyFromName("Segoe UI Variable Text", None, ctypes.byref(self._family)) != 0 or not self._family.value:
+            gdiplus.GdipCreateFontFamilyFromName("Segoe UI", None, ctypes.byref(self._family))
+
+        # UnitPixel = 2; styles: 0=Regular, 1=Bold
+        font_specs = {
+            "title": (14.5, 1),
+            "bold":  (12.2, 1),
+            "sub":   (11.6, 0),
+            "small": (10.8, 0),
+            "smallb":(10.8, 1),
+            "tiny":  (9.6, 1),
+            "huge":  (23.5, 1),
+        }
+        for k, (sz, style) in font_specs.items():
+            f = ctypes.c_void_p()
+            gdiplus.GdipCreateFont(self._family, ctypes.c_float(sz), style, 2, ctypes.byref(f))
+            self._fonts[k] = f
+
+        # StringFormats: left, center, right (all vertically centered, no-wrap, ellipsis trimming)
+        for name, align in (("left", 0), ("center", 1), ("right", 2)):
+            sf = ctypes.c_void_p()
+            gdiplus.GdipCreateStringFormat(0, 0, ctypes.byref(sf))
+            gdiplus.GdipSetStringFormatAlign(sf, align)
+            gdiplus.GdipSetStringFormatLineAlign(sf, 1)  # vertical center
+            gdiplus.GdipSetStringFormatFlags(sf, 0x00001000)  # StringFormatFlagsNoWrap
+            gdiplus.GdipSetStringFormatTrimming(sf, 3)  # StringTrimmingEllipsisCharacter
+            self._fmts[name] = sf
+
+        gdiplus.GdipCreateSolidFill(0xFFFFFFFF, ctypes.byref(self._solid_brush))
+        return self._create_surface(int(math.ceil(self.CANVAS_W * self._dpi_scale)),
+                                    int(math.ceil(self.CANVAS_H * self._dpi_scale)))
+
+    def shutdown(self) -> None:
+        self._release_surface()
+        if self._solid_brush.value:
+            gdiplus.GdipDeleteBrush(self._solid_brush)
+            self._solid_brush = ctypes.c_void_p()
+        for f in self._fonts.values():
+            if f.value:
+                gdiplus.GdipDeleteFont(f)
+        self._fonts.clear()
+        for sf in self._fmts.values():
+            if sf.value:
+                gdiplus.GdipDeleteStringFormat(sf)
+        self._fmts.clear()
+        if self._family.value:
+            gdiplus.GdipDeleteFontFamily(self._family)
+            self._family = ctypes.c_void_p()
+        if self._token.value:
+            gdiplus.GdiplusShutdown(self._token)
+            self._token = ctypes.c_void_p()
+
+    def resize_for_dpi(self, dpi_scale: float) -> None:
+        if abs(dpi_scale - self._dpi_scale) < 0.01:
+            return
+        self._dpi_scale = max(1.0, dpi_scale)
+        self._create_surface(int(math.ceil(self.CANVAS_W * self._dpi_scale)),
+                             int(math.ceil(self.CANVAS_H * self._dpi_scale)))
+
+    def _create_surface(self, px_w: int, px_h: int) -> bool:
+        self._release_surface()
+        sdc = user32.GetDC(None)
+        self._mem_dc = ctypes.c_void_p(gdi32.CreateCompatibleDC(sdc))
+        user32.ReleaseDC(None, sdc)
+        if not self._mem_dc.value:
+            return False
+
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = px_w
+        bmi.bmiHeader.biHeight = -px_h  # top-down 32bpp
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+
+        bits = ctypes.c_void_p()
+        self._dib = ctypes.c_void_p(gdi32.CreateDIBSection(self._mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0))
+        if not self._dib.value:
+            self._release_surface()
+            return False
+        self._old_bmp = ctypes.c_void_p(gdi32.SelectObject(self._mem_dc, self._dib))
+        self._surf_w = px_w
+        self._surf_h = px_h
+        return True
+
+    def _release_surface(self) -> None:
+        if self._mem_dc.value and self._old_bmp.value:
+            gdi32.SelectObject(self._mem_dc, self._old_bmp)
+        if self._dib.value:
+            gdi32.DeleteObject(self._dib)
+            self._dib = ctypes.c_void_p()
+        if self._mem_dc.value:
+            gdi32.DeleteDC(self._mem_dc)
+            self._mem_dc = ctypes.c_void_p()
+        self._old_bmp = ctypes.c_void_p()
+        self._surf_w = self._surf_h = 0
+
+    def get_last_pill(self) -> Tuple[float, float, float, float]:
+        return self._last_pill
+
+    def hit_test(self, dx: float, dy: float) -> Optional[HitRegion]:
+        for h in self._hits:
+            if h.x <= dx <= h.x + h.w and h.y <= dy <= h.y + h.h:
+                return h
+        return None
+
+    def _add_hit(self, x: float, y: float, w: float, h: float, hit_id: str, idx: int = 0) -> None:
+        self._hits.append(HitRegion(x, y, w, h, hit_id, idx))
+
+    # ---------- Drawing Primitives ----------
+    def _brush(self, argb: int) -> ctypes.c_void_p:
+        gdiplus.GdipSetSolidFillColor(self._solid_brush, argb)
+        return self._solid_brush
+
+    def _make_rrect_path(self, x: float, y: float, w: float, h: float, r: float, flat_top: bool = False) -> ctypes.c_void_p:
+        r = max(0.5, min(r, w * 0.5, h * 0.5))
+        d = r * 2.0
+        p = ctypes.c_void_p()
+        gdiplus.GdipCreatePath(0, ctypes.byref(p))
+        if flat_top:
+            gdiplus.GdipAddPathLine(p, x, y, x + w, y)
+            gdiplus.GdipAddPathLine(p, x + w, y, x + w, y + h - r)
+            gdiplus.GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0.0, 90.0)
+            gdiplus.GdipAddPathArc(p, x, y + h - d, d, d, 90.0, 90.0)
+            gdiplus.GdipAddPathLine(p, x, y + h - r, x, y)
+        else:
+            gdiplus.GdipAddPathArc(p, x, y, d, d, 180.0, 90.0)
+            gdiplus.GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0)
+            gdiplus.GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0.0, 90.0)
+            gdiplus.GdipAddPathArc(p, x, y + h - d, d, d, 90.0, 90.0)
+        gdiplus.GdipClosePathFigure(p)
+        return p
+
+    def _fill_rrect(self, g, x: float, y: float, w: float, h: float, r: float, argb: int, flat_top: bool = False) -> None:
+        if w <= 0.5 or h <= 0.5:
+            return
+        p = self._make_rrect_path(x, y, w, h, r, flat_top)
+        gdiplus.GdipFillPath(g, self._brush(argb), p)
+        gdiplus.GdipDeletePath(p)
+
+    def _stroke_rrect(self, g, x: float, y: float, w: float, h: float, r: float, argb: int, width: float = 1.0, flat_top: bool = False) -> None:
+        p = self._make_rrect_path(x, y, w, h, r, flat_top)
+        pen = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(argb, ctypes.c_float(width), 2, ctypes.byref(pen))
+        gdiplus.GdipDrawPath(g, pen, p)
+        gdiplus.GdipDeletePen(pen)
+        gdiplus.GdipDeletePath(p)
+
+    def _fill_circle(self, g, cx: float, cy: float, r: float, argb: int) -> None:
+        gdiplus.GdipFillEllipse(g, self._brush(argb), cx - r, cy - r, r * 2.0, r * 2.0)
+
+    def _stroke_circle(self, g, cx: float, cy: float, r: float, argb: int, width: float = 1.5) -> None:
+        pen = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(argb, ctypes.c_float(width), 2, ctypes.byref(pen))
+        gdiplus.GdipDrawEllipse(g, pen, cx - r, cy - r, r * 2.0, r * 2.0)
+        gdiplus.GdipDeletePen(pen)
+
+    def _line(self, g, x1: float, y1: float, x2: float, y2: float, argb: int, width: float = 1.5) -> None:
+        pen = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(argb, ctypes.c_float(width), 2, ctypes.byref(pen))
+        gdiplus.GdipSetPenStartCap(pen, 2)  # Round
+        gdiplus.GdipSetPenEndCap(pen, 2)
+        gdiplus.GdipDrawLine(g, pen, x1, y1, x2, y2)
+        gdiplus.GdipDeletePen(pen)
+
+    def _text(self, g, text: str, x: float, y: float, w: float, h: float, font_key: str, argb: int, align: str = "left") -> None:
+        if not text or w <= 1.0:
+            return
+        rf = RectF(x, y, w, h)
+        gdiplus.GdipDrawString(g, text, -1, self._fonts[font_key], ctypes.byref(rf), self._fmts[align], self._brush(argb))
+
+    # ---------- Vector Icons ----------
+    def _draw_wifi_icon(self, g, cx: float, cy: float, size: float, quality: int, connected: bool, color: int) -> None:
+        s = size * 0.5
+        dot_y = cy + s * 0.55
+        lit = (3 if quality >= 70 else 2 if quality >= 40 else 1) if connected else 0
+        self._fill_circle(g, cx, dot_y, max(1.3, s * 0.16), color if connected else 0xFFEF4444)
+
+        for i, rad in enumerate((s * 0.48, s * 0.84, s * 1.20)):
+            col = (color if i < lit else 0x45FFFFFF) if connected else 0x55EF4444
+            pen = ctypes.c_void_p()
+            gdiplus.GdipCreatePen1(col, ctypes.c_float(max(1.4, size * 0.115)), 2, ctypes.byref(pen))
+            gdiplus.GdipSetPenStartCap(pen, 2)
+            gdiplus.GdipSetPenEndCap(pen, 2)
+            gdiplus.GdipDrawArc(g, pen, cx - rad, dot_y - rad, rad * 2.0, rad * 2.0, 226.0, 88.0)
+            gdiplus.GdipDeletePen(pen)
+
+        if not connected:
+            self._line(g, cx - s * 0.75, cy - s * 0.65, cx + s * 0.75, cy + s * 0.75, 0xFFEF4444, 1.8)
+
+    def _draw_speaker_icon(self, g, cx: float, cy: float, size: float, muted: bool, color: int) -> None:
+        s = size * 0.45
+        p = ctypes.c_void_p()
+        gdiplus.GdipCreatePath(0, ctypes.byref(p))
+        pts = [
+            (cx - s * 0.9, cy - s * 0.35), (cx - s * 0.38, cy - s * 0.35),
+            (cx + s * 0.18, cy - s * 0.88), (cx + s * 0.18, cy + s * 0.88),
+            (cx - s * 0.38, cy + s * 0.35), (cx - s * 0.9, cy + s * 0.35),
+        ]
+        for i in range(len(pts)):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
+            gdiplus.GdipAddPathLine(p, x1, y1, x2, y2)
+        gdiplus.GdipClosePathFigure(p)
+        gdiplus.GdipFillPath(g, self._brush(color), p)
+        gdiplus.GdipDeletePath(p)
+
+        if muted:
+            self._line(g, cx + s * 0.45, cy - s * 0.38, cx + s * 1.05, cy + s * 0.38, 0xFFFF453A, 1.7)
+            self._line(g, cx + s * 1.05, cy - s * 0.38, cx + s * 0.45, cy + s * 0.38, 0xFFFF453A, 1.7)
+        else:
+            self._line(g, cx + s * 0.55, cy - s * 0.35, cx + s * 0.55, cy + s * 0.35, _with_alpha(color, 0.85), 1.6)
+            self._line(g, cx + s * 0.92, cy - s * 0.62, cx + s * 0.92, cy + s * 0.62, _with_alpha(color, 0.65), 1.6)
+
+    def _draw_equalizer(self, g, x: float, cy: float, max_h: float, bars: int, animated: bool, peak: float, t: float, color: int) -> None:
+        bw = 2.8
+        gap = 2.4
+        amp = min(1.0, max(0.35, peak * 2.4)) if animated else 0.25
+        for i in range(bars):
+            if animated:
+                wave = 0.5 + 0.5 * math.sin(t * (5.4 + i * 1.35) + i * 1.5)
+                bh = max(3.5, max_h * (0.22 + 0.78 * wave * amp))
+            else:
+                bh = 4.0
+            self._fill_rrect(g, x + i * (bw + gap), cy - bh * 0.5, bw, bh, 1.4, color)
+
+    def _draw_weather_icon(self, g, cx: float, cy: float, size: float, code: int, is_day: bool) -> None:
+        r = size * 0.30
+        if code <= 1:
+            if is_day:
+                self._fill_circle(g, cx, cy, r, 0xFFFACC15)
+                for i in range(8):
+                    a = i * math.pi * 0.25
+                    self._line(g, cx + math.cos(a) * r * 1.35, cy + math.sin(a) * r * 1.35,
+                               cx + math.cos(a) * r * 1.78, cy + math.sin(a) * r * 1.78, 0xFFFDE047, 1.35)
+            else:
+                self._fill_circle(g, cx, cy, r * 1.05, 0xFF93C5FD)
+        else:
+            self._fill_circle(g, cx - r * 0.55, cy + r * 0.20, r * 0.70, 0xFFE2E8F0)
+            self._fill_circle(g, cx + r * 0.08, cy - r * 0.14, r * 0.84, 0xFFF8FAFC)
+            self._fill_circle(g, cx + r * 0.74, cy + r * 0.22, r * 0.60, 0xFFE2E8F0)
+            if code >= 51:
+                for i in (-1, 0, 1):
+                    self._line(g, cx + i * r * 0.55, cy + r * 0.95, cx + i * r * 0.55 - 1.4, cy + r * 1.45, 0xFF38BDF8, 1.45)
+
+    def _draw_battery_icon(self, g, x: float, y: float, w: float, h: float, pct: int, charging: bool, color: int) -> None:
+        self._stroke_rrect(g, x, y, w - 2.5, h, 2.5, 0x90FFFFFF, 1.2)
+        self._fill_rrect(g, x + w - 2.0, y + h * 0.28, 2.0, h * 0.44, 1.0, 0x90FFFFFF)
+        fw = max(0.0, (w - 6.5) * max(0, min(100, pct)) / 100.0)
+        fc = 0xFF30D158 if charging else (0xFFFF453A if pct <= 20 else color)
+        if fw > 1.0:
+            self._fill_rrect(g, x + 2.0, y + 2.0, fw, h - 4.0, 1.2, fc)
+
+    def _draw_gear_icon(self, g, cx: float, cy: float, r: float, color: int) -> None:
+        self._stroke_circle(g, cx, cy, r * 0.58, color, 1.7)
+        for i in range(6):
+            a = i * math.pi / 3.0
+            self._line(g, cx + math.cos(a) * r * 0.64, cy + math.sin(a) * r * 0.64,
+                       cx + math.cos(a) * r * 1.02, cy + math.sin(a) * r * 1.02, color, 1.9)
+
+    def _draw_pin_icon(self, g, cx: float, cy: float, r: float, pinned: bool, color: int) -> None:
+        if pinned:
+            self._fill_circle(g, cx, cy - r * 0.15, r * 0.52, color)
+        else:
+            self._stroke_circle(g, cx, cy - r * 0.15, r * 0.50, color, 1.6)
+        self._line(g, cx, cy + r * 0.35, cx, cy + r * 1.05, color, 1.7)
+
+    def _draw_clock_icon(self, g, cx: float, cy: float, r: float, color: int) -> None:
+        self._stroke_circle(g, cx, cy, r, color, 1.6)
+        self._line(g, cx, cy, cx, cy - r * 0.58, color, 1.6)
+        self._line(g, cx, cy, cx + r * 0.46, cy + r * 0.24, color, 1.6)
+
+    def _draw_music_icon(self, g, cx: float, cy: float, r: float, color: int) -> None:
+        self._fill_circle(g, cx - r * 0.40, cy + r * 0.50, r * 0.28, color)
+        self._fill_circle(g, cx + r * 0.40, cy + r * 0.34, r * 0.28, color)
+        self._line(g, cx - r * 0.14, cy + r * 0.45, cx - r * 0.14, cy - r * 0.65, color, 1.7)
+        self._line(g, cx + r * 0.66, cy + r * 0.30, cx + r * 0.66, cy - r * 0.80, color, 1.7)
+        self._line(g, cx - r * 0.14, cy - r * 0.65, cx + r * 0.66, cy - r * 0.80, color, 2.2)
+
+    # ---------- Shell & Glass ----------
+    def _draw_shell(self, g, st: RenderState, x: float, y: float, w: float, h: float, r: float) -> None:
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        flat = st.dock_to_top and not (st.position or "").startswith("bottom_")
+
+        # Soft layered ambient shadow
+        for i in range(4, 0, -1):
+            ex = i * 2.6
+            yo = i * 2.0
+            self._fill_rrect(g, x - ex, y + yo - ex * 0.3, w + ex * 2.0, h + ex * 1.2, r + ex * 0.55, 0x16000000, flat)
+
+        clip_path = self._make_rrect_path(x, y, w, h, r, flat)
+        gdiplus.GdipSetClipPath(g, clip_path, 0)
+
+        # Vertical glass gradient fill (WrapModeTileFlipXY=3 prevents any edge seam)
+        lb = ctypes.c_void_p()
+        p1, p2 = PointF(x, y), PointF(x, y + h + 1.0)
+        gdiplus.GdipCreateLineBrush(ctypes.byref(p1), ctypes.byref(p2), th.bg_top, th.bg_bottom, 3, ctypes.byref(lb))
+        gdiplus.GdipFillRectangle(g, lb, x, y, w, h)
+        gdiplus.GdipDeleteBrush(lb)
+
+        # Smooth diagonal ambient accent glow spanning full capsule (zero tiling seam)
+        glow_a = 0.16 if st.mode in ("expanded", "peek") else 0.12
+        gl = ctypes.c_void_p()
+        gp1, gp2 = PointF(x, y + h), PointF(x + w, y)
+        gdiplus.GdipCreateLineBrush(ctypes.byref(gp1), ctypes.byref(gp2),
+                                    _with_alpha(th.accent, glow_a), _with_alpha(th.accent, 0.0), 3, ctypes.byref(gl))
+        gdiplus.GdipFillRectangle(g, gl, x, y, w, h)
+        gdiplus.GdipDeleteBrush(gl)
+
+        # Subtle top glass specular sheen
+        sh = ctypes.c_void_p()
+        sp1, sp2 = PointF(x, y), PointF(x, y + h * 0.42 + 1.0)
+        gdiplus.GdipCreateLineBrush(ctypes.byref(sp1), ctypes.byref(sp2), 0x16FFFFFF, 0x00FFFFFF, 3, ctypes.byref(sh))
+        gdiplus.GdipFillRectangle(g, sh, x, y, w, h * 0.42)
+        gdiplus.GdipDeleteBrush(sh)
+
+        gdiplus.GdipResetClip(g)
+        gdiplus.GdipDeletePath(clip_path)
+
+        # Crisp 1px glass inner border
+        self._stroke_rrect(g, x + 0.5, y + 0.5, w - 1.0, h - 1.0, max(1.0, r - 0.5), th.border, 1.0, flat)
+
+        # Privacy dots (orange=mic, green=camera)
+        if st.sys and (st.sys.mic_in_use or st.sys.cam_in_use):
+            px = x + w - 10.0
+            py = y + 8.0
+            if st.sys.cam_in_use:
+                self._fill_circle(g, px, py, 3.0, 0xFF30D158)
+                px -= 8.0
+            if st.sys.mic_in_use:
+                self._fill_circle(g, px, py, 3.0, 0xFFFF9F0A)
+
+    # ---------- Layers ----------
+    def _draw_idle(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        cy = y + h * 0.5
+        pad = 13.0
+
+        if st.idle_slide == 1 and st.sys:
+            # SLIDE 1: LIVE WI-FI ACTIVITY!
+            net = st.sys.net
+            conn = net.link_type != "none"
+            wcol = 0xFFFF453A if not conn else (th.accent if net.internet_connected else 0xFFF59E0B)
+            self._draw_wifi_icon(g, x + pad + 7.0, cy, 13.0, net.signal_quality, conn, wcol)
+            label = "Offline" if not conn else (net.ssid or ("Wi-Fi" if net.link_type == "wifi" else "Ethernet"))
+            self._text(g, label, x + pad + 18.0, y, 96.0, h, "bold", 0xFFFFFFFF, "left")
+
+            active = (net.rx_bps + net.tx_bps) > 1536.0
+            rx_s = "\u2193 " + format_speed(net.rx_bps)
+            tx_s = "\u2191 " + format_speed(net.tx_bps)
+            self._text(g, rx_s, x + 124.0, y, 74.0, h, "smallb", 0xFF38BDF8 if active else 0xD8FFFFFF, "right")
+            self._text(g, tx_s, x + w - pad - 72.0, y, 72.0, h, "small", 0xFF34D399 if active else 0xA0FFFFFF, "right")
+            return
+
+        if st.idle_slide == 2 and st.sys:
+            # SLIDE 2: CPU & RAM
+            mid = x + w * 0.5
+            for x0, lbl, pct in ((x + pad, "CPU", st.sys.cpu_pct), (mid + 4.0, "RAM", st.sys.ram_pct)):
+                self._text(g, lbl, x0, y, 28.0, h, "tiny", 0xA8EBEBF5, "left")
+                bx, bw = x0 + 28.0, 38.0
+                self._fill_rrect(g, bx, cy - 2.5, bw, 5.0, 2.5, 0x28FFFFFF)
+                bc = 0xFFFF453A if pct >= 85 else (0xFFFF9F0A if pct >= 60 else 0xFF30D158)
+                fw = max(3.0, bw * max(0, min(100, pct)) / 100.0)
+                self._fill_rrect(g, bx, cy - 2.5, fw, 5.0, 2.5, bc)
+                self._text(g, f"{pct}%", bx + bw + 5.0, y, 38.0, h, "bold", 0xFFFFFFFF, "left")
+            return
+
+        # SLIDE 0: CLOCK + DATE + WEATHER (+ Shefo live dot)
+        now = datetime.datetime.now()
+        t_str = now.strftime("%H:%M")
+        d_str = now.strftime("%a, %b %d")
+        self._fill_circle(g, x + pad + 3.0, cy, 3.2, th.accent)
+        self._text(g, t_str, x + pad + 11.0, y, 48.0, h, "bold", 0xFFFFFFFF, "left")
+        self._text(g, d_str, x + 68.0, y, w - 134.0, h, "sub", 0xACEBEBF5, "left")
+
+        if st.cfg and st.cfg.show_weather and st.weather and st.weather.valid:
+            self._draw_weather_icon(g, x + w - pad - 38.0, cy, 13.0, st.weather.weather_code, st.weather.is_day)
+            self._text(g, f"{round(st.weather.temp_c)}\u00b0", x + w - pad - 30.0, y, 30.0, h, "bold", 0xFFFFFFFF, "right")
+        elif st.sys:
+            conn = st.sys.net.link_type != "none"
+            self._draw_wifi_icon(g, x + w - pad - 8.0, cy, 13.0, st.sys.net.signal_quality, conn, th.accent if conn else 0xFFFF453A)
+
+    def _draw_compact(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        cy = y + h * 0.5
+        pad = 12.0
+
+        if st.media and st.media.has_media and st.media.is_playing:
+            self._fill_rrect(g, x + pad, cy - 10.0, 20.0, 20.0, 6.0, th.accent_soft)
+            self._draw_music_icon(g, x + pad + 10.0, cy, 5.5, th.accent)
+            self._text(g, st.media.title, x + pad + 26.0, y, w - pad * 2 - 64.0, h, "bold", 0xFFFFFFFF, "left")
+            self._draw_equalizer(g, x + w - 34.0, cy, 14.0, 4, True, st.media.audio_peak, st.anim_time, th.accent)
+        elif st.timer and st.timer.running:
+            self._draw_clock_icon(g, x + pad + 8.0, cy, 6.8, 0xFFFF9F0A)
+            lbl = ("Break" if st.timer.on_break else "Focus") if st.timer.focus_mode else "Timer"
+            self._text(g, lbl, x + pad + 22.0, y, w - 100.0, h, "sub", 0xCCFFFFFF, "left")
+            t_str = f"{st.timer.remaining_sec // 60:02d}:{st.timer.remaining_sec % 60:02d}"
+            self._text(g, t_str, x + w - 72.0, y, 58.0, h, "bold", 0xFFFF9F0A, "right")
+
+    def _draw_toast(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        if not st.toast:
+            return
+        cy = y + h * 0.5
+        pad = 14.0
+        ac = st.toast.accent
+        ix = x + pad + 7.0
+
+        k = st.toast.kind
+        if k == "volume":
+            self._draw_speaker_icon(g, ix, cy, 14.0, st.muted, ac)
+        elif k == "wifi_on":
+            self._draw_wifi_icon(g, ix, cy, 14.0, st.sys.net.signal_quality if st.sys else 90, True, 0xFF30D158)
+        elif k == "wifi_off":
+            self._draw_wifi_icon(g, ix, cy, 14.0, 0, False, 0xFFFF453A)
+        elif k == "battery":
+            self._draw_battery_icon(g, x + pad, cy - 5.5, 18.0, 11.0,
+                                    st.sys.battery_pct if st.sys else 100, bool(st.sys and st.sys.battery_charging), ac)
+        elif k == "timer_done":
+            self._draw_clock_icon(g, ix, cy, 7.0, 0xFFFF9F0A)
+        else:
+            self._fill_circle(g, ix, cy, 4.5, ac)
+
+        if st.toast.progress >= 0.0:
+            self._text(g, st.toast.title, x + pad + 24.0, y, 86.0, h, "bold", 0xFFFFFFFF, "left")
+            bx = x + 116.0
+            bw = w - 116.0 - 54.0
+            self._fill_rrect(g, bx, cy - 3.5, bw, 7.0, 3.5, 0x26FFFFFF)
+            fw = max(0.0, bw * max(0.0, min(1.0, st.toast.progress)))
+            if fw > 1.0:
+                self._fill_rrect(g, bx, cy - 3.5, fw, 7.0, 3.5, ac)
+            self._text(g, st.toast.value_text, x + w - 52.0, y, 38.0, h, "bold", 0xE6FFFFFF, "right")
+        else:
+            self._text(g, st.toast.title, x + pad + 24.0, y, w - 140.0, h, "bold", 0xFFFFFFFF, "left")
+            self._text(g, st.toast.value_text, x + w - 116.0, y, 102.0, h, "sub", 0xBCEBEBF5, "right")
+
+    def _draw_peek(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        if not st.media:
+            return
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        pad = 14.0
+        cy = y + h * 0.5
+        self._fill_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, th.accent_soft)
+        self._stroke_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, _with_alpha(th.accent, 0.55), 1.0)
+        self._draw_music_icon(g, x + pad + 26.0, cy, 13.0, th.accent)
+
+        tx = x + pad + 64.0
+        tw = w - (pad + 64.0) - 48.0
+        self._text(g, f"NOW PLAYING \u00b7 {st.media.app_name}", tx, y + 12.0, tw, 15.0, "tiny", th.accent, "left")
+        self._text(g, st.media.title, tx, y + 28.0, tw, 22.0, "title", 0xFFFFFFFF, "left")
+        self._text(g, st.media.artist, tx, y + 50.0, tw, 18.0, "sub", 0xA8EBEBF5, "left")
+        self._draw_equalizer(g, x + w - 40.0, cy, 22.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, th.accent)
+
+    # ---------- Expanded Panel ----------
+    def _draw_expanded(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        pad = 16.0
+        top_y = y + 10.0
+        hdr_h = 28.0
+        cy = top_y + hdr_h * 0.5
+
+        # Brand chip: "Shefo Island"
+        self._fill_rrect(g, x + pad, top_y + 2.0, 110.0, hdr_h - 4.0, 12.0, 0x16FFFFFF)
+        live_m = bool(st.media and st.media.has_media and st.media.is_playing)
+        self._fill_circle(g, x + pad + 10.0, cy, 3.3, 0xFF30D158 if live_m else th.accent)
+        chip_txt = st.media.app_name if live_m else "Shefo Island"
+        self._text(g, chip_txt, x + pad + 18.0, top_y, 88.0, hdr_h, "smallb", 0xF2FFFFFF, "left")
+
+        # Center segmented tabs
+        tabs = ("Media", "Apps", "Shelf", "Timer", "System")
+        seg_w = 285.0
+        seg_x = x + w * 0.5 - seg_w * 0.5 + 6.0
+        self._fill_rrect(g, seg_x, top_y + 1.0, seg_w, hdr_h - 2.0, 13.0, 0x12FFFFFF)
+        tab_w = seg_w / 5.0
+        for i, name in enumerate(tabs):
+            tx = seg_x + i * tab_w + 2.0
+            ty = top_y + 3.0
+            tw = tab_w - 4.0
+            th_h = hdr_h - 6.0
+            self._add_hit(tx, ty, tw, th_h, "tab", i)
+            active = (st.tab == i)
+            hov = (st.hover_id == "tab" and st.hover_index == i)
+            if active:
+                self._fill_rrect(g, tx, ty, tw, th_h, 11.0, 0x2AFFFFFF)
+                self._stroke_rrect(g, tx, ty, tw, th_h, 11.0, _with_alpha(th.accent, 0.50), 0.9)
+            elif hov:
+                self._fill_rrect(g, tx, ty, tw, th_h, 11.0, 0x15FFFFFF)
+            self._text(g, name, tx, ty, tw, th_h, "smallb", 0xFFFFFFFF if active else 0xA8EBEBF5, "center")
+            if i == 2 and st.cfg and st.cfg.shelf_items:
+                self._fill_circle(g, tx + tw - 6.0, ty + 5.0, 2.4, th.accent)
+
+        # Pin, Settings, Live Clock
+        pin_x = x + w - pad - 102.0
+        self._add_hit(pin_x, top_y + 2.0, 24.0, hdr_h - 4.0, "pin")
+        if st.pinned or st.hover_id == "pin":
+            self._fill_rrect(g, pin_x, top_y + 2.0, 24.0, hdr_h - 4.0, 10.0, th.accent_soft if st.pinned else 0x18FFFFFF)
+        self._draw_pin_icon(g, pin_x + 12.0, cy, 5.5, st.pinned, th.accent if st.pinned else 0xBCFFFFFF)
+
+        gear_x = x + w - pad - 74.0
+        self._add_hit(gear_x, top_y + 2.0, 24.0, hdr_h - 4.0, "settings")
+        in_set = (st.tab == 5)
+        if in_set or st.hover_id == "settings":
+            self._fill_rrect(g, gear_x, top_y + 2.0, 24.0, hdr_h - 4.0, 10.0, th.accent_soft if in_set else 0x18FFFFFF)
+        self._draw_gear_icon(g, gear_x + 12.0, cy, 5.8, th.accent if in_set else 0xBCFFFFFF)
+
+        self._text(g, datetime.datetime.now().strftime("%H:%M"), x + w - pad - 48.0, top_y, 48.0, hdr_h, "bold", 0xF0FFFFFF, "right")
+
+        # Divider
+        div_y = top_y + hdr_h + 6.0
+        self._line(g, x + pad, div_y, x + w - pad, div_y, 0x18FFFFFF, 1.0)
+
+        bx, by = x + pad, div_y + 8.0
+        bw, bh = w - pad * 2.0, (y + h - 14.0) - by
+
+        if st.tab == 0:
+            self._draw_media_tab(g, st, bx, by, bw, bh)
+        elif st.tab == 1:
+            self._draw_apps_tab(g, st, bx, by, bw, bh)
+        elif st.tab == 2:
+            self._draw_shelf_tab(g, st, bx, by, bw, bh)
+        elif st.tab == 3:
+            self._draw_timer_tab(g, st, bx, by, bw, bh)
+        elif st.tab == 4:
+            self._draw_system_tab(g, st, bx, by, bw, bh)
+        elif st.tab == 5:
+            self._draw_settings_tab(g, st, bx, by, bw, bh)
+
+    def _draw_media_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        has = bool(st.media and st.media.has_media)
+        cy = y + h * 0.5
+
+        # Left artwork / visualizer tile
+        art_sz = 104.0
+        ax, ay = x + 4.0, cy - art_sz * 0.5 - 4.0
+        self._fill_rrect(g, ax - 4.0, ay - 4.0, art_sz + 8.0, art_sz + 8.0, 20.0, _with_alpha(th.accent, 0.20 if has else 0.08))
+        self._fill_rrect(g, ax, ay, art_sz, art_sz, 16.0, th.card_bg)
+        self._stroke_rrect(g, ax, ay, art_sz, art_sz, 16.0, _with_alpha(th.accent, 0.45 if has else 0.14), 1.0)
+        if has and st.media and st.media.is_playing:
+            self._draw_equalizer(g, ax + 26.0, ay + art_sz * 0.5, 44.0, 6, True, st.media.audio_peak, st.anim_time, th.accent)
+        else:
+            self._draw_music_icon(g, ax + art_sz * 0.5, ay + art_sz * 0.5, 20.0, th.accent if has else 0x80FFFFFF)
+
+        rx = ax + art_sz + 18.0
+        rw = (x + w) - rx
+
+        if has and st.media:
+            self._text(g, st.media.app_name.upper(), rx, y + 8.0, rw - 46.0, 14.0, "tiny", th.accent, "left")
+            self._text(g, st.media.title, rx, y + 24.0, rw - 46.0, 24.0, "title", 0xFFFFFFFF, "left")
+            self._text(g, st.media.artist or "Playing", rx, y + 48.0, rw - 46.0, 18.0, "sub", 0xB0EBEBF5, "left")
+            self._draw_equalizer(g, x + w - 34.0, y + 36.0, 20.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, th.accent)
+        else:
+            self._text(g, "MEDIA CONTROLS", rx, y + 8.0, rw, 14.0, "tiny", 0x88EBEBF5, "left")
+            self._text(g, "Nothing playing right now", rx, y + 24.0, rw, 24.0, "title", 0xFFFFFFFF, "left")
+            self._text(g, "Play Spotify, YouTube, or VLC \u2014 controls & live equalizer work anytime.", rx, y + 48.0, rw, 18.0, "sub", 0x98EBEBF5, "left")
+
+        # Transport controls + Volume slider
+        ctl_y = y + 114.0
+
+        def circle_btn(cx: float, rad: float, hid: str, primary: bool):
+            self._add_hit(cx - rad, ctl_y - rad, rad * 2.0, rad * 2.0, hid)
+            hov = (st.hover_id == hid)
+            bg = (0xFFFFFFFF if hov else 0xF0FFFFFF) if primary else (0x28FFFFFF if hov else 0x14FFFFFF)
+            self._fill_circle(g, cx, ctl_y, rad, bg)
+
+        # Prev
+        px = rx + 18.0
+        circle_btn(px, 17.0, "media_prev", False)
+        self._fill_rrect(g, px - 6.0, ctl_y - 5.5, 2.2, 11.0, 1.0, 0xFFFFFFFF)
+        p = ctypes.c_void_p()
+        gdiplus.GdipCreatePath(0, ctypes.byref(p))
+        gdiplus.GdipAddPathLine(p, px - 2.5, ctl_y, px + 6.0, ctl_y - 5.8)
+        gdiplus.GdipAddPathLine(p, px + 6.0, ctl_y - 5.8, px + 6.0, ctl_y + 5.8)
+        gdiplus.GdipClosePathFigure(p)
+        gdiplus.GdipFillPath(g, self._brush(0xFFFFFFFF), p)
+        gdiplus.GdipDeletePath(p)
+
+        # Play / Pause
+        plx = rx + 64.0
+        circle_btn(plx, 21.0, "media_toggle", True)
+        if has and st.media and st.media.is_playing:
+            self._fill_rrect(g, plx - 5.5, ctl_y - 7.0, 4.0, 14.0, 1.3, 0xFF0A0D14)
+            self._fill_rrect(g, plx + 1.5, ctl_y - 7.0, 4.0, 14.0, 1.3, 0xFF0A0D14)
+        else:
+            p2 = ctypes.c_void_p()
+            gdiplus.GdipCreatePath(0, ctypes.byref(p2))
+            gdiplus.GdipAddPathLine(p2, plx - 4.5, ctl_y - 7.0, plx + 7.5, ctl_y)
+            gdiplus.GdipAddPathLine(p2, plx + 7.5, ctl_y, plx - 4.5, ctl_y + 7.0)
+            gdiplus.GdipClosePathFigure(p2)
+            gdiplus.GdipFillPath(g, self._brush(0xFF0A0D14), p2)
+            gdiplus.GdipDeletePath(p2)
+
+        # Next
+        nx = rx + 110.0
+        circle_btn(nx, 17.0, "media_next", False)
+        self._fill_rrect(g, nx + 4.0, ctl_y - 5.5, 2.2, 11.0, 1.0, 0xFFFFFFFF)
+        p3 = ctypes.c_void_p()
+        gdiplus.GdipCreatePath(0, ctypes.byref(p3))
+        gdiplus.GdipAddPathLine(p3, nx + 2.5, ctl_y, nx - 6.0, ctl_y - 5.8)
+        gdiplus.GdipAddPathLine(p3, nx - 6.0, ctl_y - 5.8, nx - 6.0, ctl_y + 5.8)
+        gdiplus.GdipClosePathFigure(p3)
+        gdiplus.GdipFillPath(g, self._brush(0xFFFFFFFF), p3)
+        gdiplus.GdipDeletePath(p3)
+
+        # Volume mute + interactive slider
+        vx = nx + 34.0
+        self._add_hit(vx - 4.0, ctl_y - 14.0, 26.0, 28.0, "media_mute")
+        self._draw_speaker_icon(g, vx + 9.0, ctl_y, 14.5, st.muted, 0xEAFFFFFF)
+
+        bar_x = vx + 26.0
+        bar_w = (x + w - 38.0) - bar_x
+        self._add_hit(bar_x - 4.0, ctl_y - 12.0, bar_w + 8.0, 24.0, "media_vol")
+        self._fill_rrect(g, bar_x, ctl_y - 3.0, bar_w, 6.0, 3.0, 0x26FFFFFF)
+        pct = 0.0 if st.muted else max(0.0, min(100.0, st.volume_pct))
+        vw = bar_w * pct / 100.0
+        if vw > 1.0:
+            self._fill_rrect(g, bar_x, ctl_y - 3.0, vw, 6.0, 3.0, th.accent)
+        self._fill_circle(g, bar_x + vw, ctl_y, 5.0, 0xFFFFFFFF)
+        self._text(g, f"{round(pct)}%", x + w - 36.0, ctl_y - 10.0, 36.0, 20.0, "smallb", 0xC8FFFFFF, "right")
+
+    def _draw_apps_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        self._text(g, "Click \u00d7 to remove an app" if st.apps_edit else "Click any app to launch",
+                   x, y, w - 130.0, 22.0, "sub", 0xA8EBEBF5, "left")
+
+        self._add_hit(x + w - 122.0, y, 58.0, 22.0, "app_add")
+        self._fill_rrect(g, x + w - 122.0, y, 58.0, 22.0, 10.0, 0x2AFFFFFF if st.hover_id == "app_add" else 0x16FFFFFF)
+        self._text(g, "+ Add", x + w - 122.0, y, 58.0, 22.0, "smallb", 0xFFFFFFFF, "center")
+
+        self._add_hit(x + w - 56.0, y, 56.0, 22.0, "app_edit")
+        self._fill_rrect(g, x + w - 56.0, y, 56.0, 22.0, 10.0,
+                         th.accent_soft if st.apps_edit else (0x2AFFFFFF if st.hover_id == "app_edit" else 0x16FFFFFF))
+        self._text(g, "Done" if st.apps_edit else "Edit", x + w - 56.0, y, 56.0, 22.0, "smallb",
+                   th.accent if st.apps_edit else 0xFFFFFFFF, "center")
+
+        if not st.cfg:
+            return
+        badges = (0xFF38BDF8, 0xFF34D399, 0xFFA78BFA, 0xFFF59E0B, 0xFFFB7185, 0xFF60A5FA, 0xFF2DD4BF, 0xFFF97316)
+        cols, gap = 4, 10.0
+        gt = y + 30.0
+        tw = (w - gap * (cols - 1)) / cols
+        th_h = (h - 30.0 - gap) * 0.5
+        for i, app in enumerate(st.cfg.pinned_apps[:8]):
+            r, c = divmod(i, cols)
+            tx, ty = x + c * (tw + gap), gt + r * (th_h + gap)
+            hov = (st.hover_id == "app_tile" and st.hover_index == i)
+            self._fill_rrect(g, tx, ty, tw, th_h, 14.0, 0x20FFFFFF if hov else th.card_bg)
+            self._stroke_rrect(g, tx, ty, tw, th_h, 14.0, _with_alpha(th.accent, 0.55) if hov else th.card_border, 1.0)
+
+            bc = badges[i % len(badges)]
+            by = ty + th_h * 0.5 - 14.0
+            self._fill_rrect(g, tx + 10.0, by, 28.0, 28.0, 8.0, _with_alpha(bc, 0.24))
+            self._stroke_rrect(g, tx + 10.0, by, 28.0, 28.0, 8.0, _with_alpha(bc, 0.65), 1.0)
+            self._text(g, app.name[:1].upper(), tx + 10.0, by, 28.0, 28.0, "bold", bc, "center")
+            self._text(g, app.name, tx + 44.0, ty, tw - 52.0, th_h, "bold", 0xF2FFFFFF, "left")
+
+            if st.apps_edit:
+                self._add_hit(tx + tw - 22.0, ty + 4.0, 18.0, 18.0, "app_remove", i)
+                self._fill_circle(g, tx + tw - 13.0, ty + 13.0, 8.0, 0xFFE11D48)
+                self._text(g, "\u00d7", tx + tw - 22.0, ty + 4.0, 18.0, 18.0, "smallb", 0xFFFFFFFF, "center")
+            else:
+                self._add_hit(tx, ty, tw, th_h, "app_tile", i)
+
+    def _draw_shelf_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        items = st.cfg.shelf_items if st.cfg else []
+        if not items:
+            self._fill_rrect(g, x, y + 6.0, w, h - 12.0, 18.0, th.card_bg)
+            self._stroke_rrect(g, x, y + 6.0, w, h - 12.0, 18.0, 0x35FFFFFF, 1.2)
+            cy = y + h * 0.5
+            self._text(g, "Drop files onto Shefo Island", x, cy - 22.0, w, 22.0, "title", 0xFFFFFFFF, "center")
+            self._text(g, "Drag any file here (even while collapsed) to stash it handy \u00b7 Click to open",
+                       x + 16.0, cy + 2.0, w - 32.0, 20.0, "small", 0x98EBEBF5, "center")
+            return
+
+        n = len(items)
+        self._text(g, f"{n} item{'s' if n != 1 else ''} on shelf \u00b7 Click to open", x, y, w - 80.0, 22.0, "sub", 0xA8EBEBF5, "left")
+        self._add_hit(x + w - 64.0, y, 64.0, 22.0, "shelf_clear")
+        self._fill_rrect(g, x + w - 64.0, y, 64.0, 22.0, 10.0, 0x35EF4444 if st.hover_id == "shelf_clear" else 0x16FFFFFF)
+        self._text(g, "Clear", x + w - 64.0, y, 64.0, 22.0, "smallb", 0xFFFFFFFF, "center")
+
+        cols, gap = 2, 8.0
+        top = y + 28.0
+        tw = (w - gap) * 0.5
+        th_h = 42.0
+        for i, it in enumerate(items[:6]):
+            r, c = divmod(i, cols)
+            tx, ty = x + c * (tw + gap), top + r * (th_h + gap)
+            hov = (st.hover_id == "shelf_item" and st.hover_index == i)
+            self._fill_rrect(g, tx, ty, tw, th_h, 12.0, 0x20FFFFFF if hov else th.card_bg)
+            self._stroke_rrect(g, tx, ty, tw, th_h, 12.0, th.card_border, 1.0)
+            self._add_hit(tx + tw - 26.0, ty + 8.0, 22.0, 26.0, "shelf_remove", i)
+            self._add_hit(tx, ty, tw - 26.0, th_h, "shelf_item", i)
+
+            self._fill_rrect(g, tx + 8.0, ty + 8.0, 26.0, 26.0, 7.0, 0x33F59E0B if it.is_dir else th.accent_soft)
+            self._text(g, "D" if it.is_dir else "F", tx + 8.0, ty + 8.0, 26.0, 26.0, "smallb",
+                       0xFFF59E0B if it.is_dir else th.accent, "center")
+            self._text(g, it.name, tx + 40.0, ty + 4.0, tw - 70.0, 18.0, "bold", 0xFFFFFFFF, "left")
+            meta = "Folder" if it.is_dir else format_bytes(it.size_bytes)
+            self._text(g, meta, tx + 40.0, ty + 22.0, tw - 70.0, 16.0, "tiny", 0x8CEBEBF5, "left")
+            rm_col = 0xFFFF453A if (st.hover_id == "shelf_remove" and st.hover_index == i) else 0x88FFFFFF
+            self._text(g, "\u00d7", tx + tw - 26.0, ty + 8.0, 22.0, 26.0, "bold", rm_col, "center")
+
+    def _draw_timer_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        if not st.timer:
+            return
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        cx, cy, rad = x + 90.0, y + h * 0.5, 58.0
+        self._stroke_circle(g, cx, cy, rad, 0x1EFFFFFF, 7.0)
+
+        frac = (st.timer.remaining_sec / st.timer.total_sec) if st.timer.total_sec > 0 else 0.0
+        ring_col = 0xFF30D158 if st.timer.on_break else (0xFFFF9F0A if st.timer.focus_mode else th.accent)
+        if frac > 0.005:
+            pen = ctypes.c_void_p()
+            gdiplus.GdipCreatePen1(ring_col, ctypes.c_float(7.0), 2, ctypes.byref(pen))
+            gdiplus.GdipSetPenStartCap(pen, 2)
+            gdiplus.GdipSetPenEndCap(pen, 2)
+            gdiplus.GdipDrawArc(g, pen, cx - rad, cy - rad, rad * 2.0, rad * 2.0, -90.0, 360.0 * min(1.0, frac))
+            gdiplus.GdipDeletePen(pen)
+
+        t_str = f"{st.timer.remaining_sec // 60:02d}:{st.timer.remaining_sec % 60:02d}"
+        self._text(g, t_str, cx - 54.0, cy - 22.0, 108.0, 32.0, "huge", 0xFFFFFFFF, "center")
+        lbl = (("Break time" if st.timer.on_break else "Focus mode") if st.timer.focus_mode else "Running") if st.timer.running else (
+            "Paused" if st.timer.remaining_sec > 0 else "Pick a time")
+        self._text(g, lbl, cx - 50.0, cy + 12.0, 100.0, 18.0, "small", 0xA8EBEBF5, "center")
+
+        rx = x + 186.0
+        self._text(g, "QUICK PRESETS", rx, y + 12.0, w - 190.0, 16.0, "tiny", 0x8CEBEBF5, "left")
+        px, py = rx, y + 34.0
+        for i, pl in enumerate(("1m", "5m", "10m", "25m", "Focus 25/5")):
+            pw = 96.0 if i == 4 else 52.0
+            self._add_hit(px, py, pw, 34.0, "timer_preset", i)
+            hov = (st.hover_id == "timer_preset" and st.hover_index == i)
+            is_f = (i == 4 and st.timer.focus_mode)
+            self._fill_rrect(g, px, py, pw, 34.0, 12.0, 0x33FF9F0A if is_f else (0x26FFFFFF if hov else 0x15FFFFFF))
+            self._stroke_rrect(g, px, py, pw, 34.0, 12.0, 0xFFFF9F0A if is_f else 0x1EFFFFFF, 1.0)
+            self._text(g, pl, px, py, pw, 34.0, "smallb", 0xFFFF9F0A if is_f else 0xFFFFFFFF, "center")
+            px += pw + 8.0
+
+        ay = y + 94.0
+        self._add_hit(rx, ay, 96.0, 38.0, "timer_reset")
+        self._fill_rrect(g, rx, ay, 96.0, 38.0, 14.0, 0x28FFFFFF if st.hover_id == "timer_reset" else 0x15FFFFFF)
+        self._text(g, "Reset", rx, ay, 96.0, 38.0, "bold", 0xE8FFFFFF, "center")
+
+        go_w = (x + w - 8.0) - (rx + 108.0)
+        self._add_hit(rx + 108.0, ay, go_w, 38.0, "timer_start")
+        go_col = 0xFFFF9F0A if st.timer.running else th.accent
+        self._fill_rrect(g, rx + 108.0, ay, go_w, 38.0, 14.0, _with_alpha(go_col, 1.0 if st.hover_id == "timer_start" else 0.90))
+        self._text(g, "Pause" if st.timer.running else "Start Timer", rx + 108.0, ay, go_w, 38.0, "bold", 0xFF0A0D14, "center")
+
+    def _draw_system_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        gap = 10.0
+        tw = w - gap * 2.0
+        c1w, c2w, c3w = tw * 0.42, tw * 0.30, tw * 0.28
+        c1x, c2x, c3x = x, x + c1w + gap, x + c1w + gap + c2w + gap
+
+        for cx, cw in ((c1x, c1w), (c2x, c2w), (c3x, c3w)):
+            self._fill_rrect(g, cx, y, cw, h, 16.0, th.card_bg)
+            self._stroke_rrect(g, cx, y, cw, h, 16.0, th.card_border, 1.0)
+
+        # === CARD 1: LIVE WI-FI ACTIVITY + WEATHER ===
+        if st.sys:
+            net = st.sys.net
+            conn = net.link_type != "none"
+            wcol = 0xFFFF453A if not conn else (th.accent if net.internet_connected else 0xFFF59E0B)
+            self._draw_wifi_icon(g, c1x + 20.0, y + 20.0, 14.0, net.signal_quality, conn, wcol)
+            ntitle = "Disconnected" if not conn else (net.ssid or ("Wi-Fi" if net.link_type == "wifi" else "Ethernet"))
+            self._text(g, ntitle, c1x + 34.0, y + 9.0, c1w - 86.0, 20.0, "bold", 0xFFFFFFFF, "left")
+
+            sig_str = "Offline" if not conn else (f"{net.signal_quality}%" if net.link_type == "wifi" else "LAN")
+            self._text(g, sig_str, c1x + c1w - 54.0, y + 9.0, 42.0, 20.0, "bold", wcol, "right")
+
+            # Live Download & Upload speeds
+            self._text(g, "\u2193 " + format_speed(net.rx_bps), c1x + 12.0, y + 32.0, c1w * 0.50, 18.0, "bold", 0xFF38BDF8, "left")
+            self._text(g, "\u2191 " + format_speed(net.tx_bps), c1x + c1w * 0.46, y + 32.0, c1w * 0.54 - 12.0, 18.0, "bold", 0xFF34D399, "right")
+
+            # Live 28-sample Wi-Fi Activity Sparkline!
+            spx, spy, spw, sph = c1x + 12.0, y + 52.0, c1w - 24.0, 40.0
+            self._fill_rrect(g, spx, spy, spw, sph, 8.0, 0x1C000000)
+            self._stroke_rrect(g, spx, spy, spw, sph, 8.0, 0x16FFFFFF, 0.8)
+
+            hist = net.history
+            n_pts = len(hist)
+            max_v = max(24.0, max(hist) if hist else 24.0)
+            sx0, sw = spx + 4.0, spw - 8.0
+            sy_bot, sh = spy + sph - 4.0, sph - 10.0
+
+            pts = []
+            for i in range(n_pts):
+                v = hist[(net.history_head + i) % n_pts]
+                norm = max(0.0, min(1.0, v / max_v))
+                pts.append((sx0 + sw * (i / max(1, n_pts - 1)), sy_bot - norm * sh))
+
+            if len(pts) >= 2:
+                fp = ctypes.c_void_p()
+                lp = ctypes.c_void_p()
+                gdiplus.GdipCreatePath(0, ctypes.byref(fp))
+                gdiplus.GdipCreatePath(0, ctypes.byref(lp))
+                gdiplus.GdipAddPathLine(fp, pts[0][0], sy_bot, pts[0][0], pts[0][1])
+                for i in range(len(pts) - 1):
+                    gdiplus.GdipAddPathLine(lp, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
+                    gdiplus.GdipAddPathLine(fp, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
+                gdiplus.GdipAddPathLine(fp, pts[-1][0], pts[-1][1], pts[-1][0], sy_bot)
+                gdiplus.GdipClosePathFigure(fp)
+                gdiplus.GdipFillPath(g, self._brush(_with_alpha(wcol, 0.24)), fp)
+
+                pen = ctypes.c_void_p()
+                gdiplus.GdipCreatePen1(_with_alpha(wcol, 0.95), ctypes.c_float(1.6), 2, ctypes.byref(pen))
+                gdiplus.GdipSetPenLineJoin(pen, 2)
+                gdiplus.GdipDrawPath(g, pen, lp)
+                gdiplus.GdipDeletePen(pen)
+                gdiplus.GdipDeletePath(fp)
+                gdiplus.GdipDeletePath(lp)
+
+            # PHY link speed & Live ICMP Ping
+            meta = f"{net.wifi_gen} \u00b7 {net.link_mbps} Mbps" if (conn and net.link_mbps > 0) else ("Connected" if conn else "No network")
+            self._text(g, meta, c1x + 12.0, y + 96.0, c1w - 78.0, 15.0, "tiny", 0x90EBEBF5, "left")
+            if conn and net.ping_ms >= 0:
+                p_col = 0xFF30D158 if net.ping_ms < 50 else (0xFFFF9F0A if net.ping_ms < 120 else 0xFFFF453A)
+                self._text(g, f"{net.ping_ms} ms", c1x + c1w - 66.0, y + 96.0, 54.0, 15.0, "tiny", p_col, "right")
+            else:
+                self._text(g, "-- ms", c1x + c1w - 66.0, y + 96.0, 54.0, 15.0, "tiny", 0x60EBEBF5, "right")
+
+            # Current IP Location & Public IP
+            if net.ip_location or net.public_ip:
+                ip_line = f"{net.ip_location} \u00b7 {net.public_ip}" if (net.ip_location and net.public_ip) else (net.ip_location or net.public_ip)
+            else:
+                ip_line = "Detecting IP location\u2026"
+            self._text(g, ip_line, c1x + 12.0, y + 112.0, c1w - 24.0, 15.0, "tiny", 0xA8EBEBF5, "left")
+
+            # Compact Weather footer
+            self._line(g, c1x + 10.0, y + h - 34.0, c1x + c1w - 10.0, y + h - 34.0, 0x16FFFFFF, 1.0)
+            if st.weather and st.weather.valid:
+                self._draw_weather_icon(g, c1x + 22.0, y + h - 17.0, 13.0, st.weather.weather_code, st.weather.is_day)
+                wtxt = f"{round(st.weather.temp_c)}\u00b0 \u00b7 {st.weather.condition} \u00b7 {st.weather.city}"
+                self._text(g, wtxt, c1x + 36.0, y + h - 28.0, c1w - 46.0, 22.0, "small", 0xDCEBEBF5, "left")
+            else:
+                self._text(g, "Weather updating\u2026", c1x + 12.0, y + h - 26.0, c1w - 24.0, 18.0, "tiny", 0x70EBEBF5, "left")
+
+        # === CARD 2: CPU / RAM / BATTERY / PRIVACY ===
+        if st.sys:
+            def draw_meter(my: float, lbl: str, val_s: str, pct: int, force_col: int = 0):
+                self._text(g, lbl, c2x + 12.0, my, 64.0, 16.0, "small", 0xB8EBEBF5, "left")
+                self._text(g, val_s, c2x + 62.0, my, c2w - 74.0, 16.0, "smallb", 0xFFFFFFFF, "right")
+                bw = c2w - 24.0
+                self._fill_rrect(g, c2x + 12.0, my + 20.0, bw, 5.0, 2.5, 0x22FFFFFF)
+                col = force_col if force_col else (0xFFFF453A if pct >= 85 else (0xFFFF9F0A if pct >= 60 else 0xFF30D158))
+                fw = max(3.0, bw * max(0, min(100, pct)) / 100.0)
+                self._fill_rrect(g, c2x + 12.0, my + 20.0, fw, 5.0, 2.5, col)
+
+            draw_meter(y + 12.0, "CPU", f"{st.sys.cpu_pct}%", st.sys.cpu_pct)
+            draw_meter(y + 52.0, "Memory", f"{st.sys.ram_used_gb:.1f}/{st.sys.ram_total_gb:.0f} GB", st.sys.ram_pct)
+            if st.sys.has_battery:
+                bcol = 0xFF30D158 if st.sys.battery_charging else (0xFFFF453A if st.sys.battery_pct <= 20 else th.accent)
+                bstr = f"{st.sys.battery_pct}%{' \u26a1' if st.sys.battery_charging else ''}"
+                draw_meter(y + 92.0, "Battery", bstr, st.sys.battery_pct, bcol)
+            else:
+                draw_meter(y + 92.0, "Power", "AC Plugged", 100, th.accent)
+
+            pv = st.sys.mic_in_use or st.sys.cam_in_use
+            pv_col = 0xFF30D158 if st.sys.cam_in_use else (0xFFFF9F0A if st.sys.mic_in_use else 0x70EBEBF5)
+            self._fill_circle(g, c2x + 16.0, y + h - 17.0, 3.5, pv_col)
+            pv_txt = "Mic & Cam idle" if not pv else f"{'Cam' if st.sys.cam_in_use else 'Mic'}: {st.sys.privacy_app or 'In use'}"
+            self._text(g, pv_txt, c2x + 25.0, y + h - 26.0, c2w - 35.0, 18.0, "tiny", 0xFFFFFFFF if pv else 0x82EBEBF5, "left")
+
+        # === CARD 3: CLIPBOARD HISTORY ===
+        self._text(g, "Clipboard", c3x + 12.0, y + 9.0, c3w - 36.0, 18.0, "bold", 0xFFFFFFFF, "left")
+        self._add_hit(c3x + c3w - 28.0, y + 8.0, 20.0, 20.0, "clip_clear")
+        self._text(g, "\u00d7", c3x + c3w - 28.0, y + 8.0, 20.0, 20.0, "bold",
+                   0xFFFF453A if st.hover_id == "clip_clear" else 0x88FFFFFF, "center")
+
+        if not st.clips:
+            self._text(g, "Copy text to save it", c3x + 8.0, y + 66.0, c3w - 16.0, 22.0, "small", 0x6CEBEBF5, "center")
+        else:
+            cy_c = y + 32.0
+            for i, txt in enumerate(st.clips[:5]):
+                self._add_hit(c3x + 8.0, cy_c, c3w - 16.0, 23.0, "clip_item", i)
+                hov = (st.hover_id == "clip_item" and st.hover_index == i)
+                self._fill_rrect(g, c3x + 8.0, cy_c, c3w - 16.0, 23.0, 7.0, 0x24FFFFFF if hov else 0x0FFFFFFF)
+                self._text(g, txt, c3x + 14.0, cy_c, c3w - 28.0, 23.0, "small", 0xE6FFFFFF, "left")
+                cy_c += 26.0
+
+    def _draw_settings_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        if not st.cfg:
+            return
+        th = get_theme(st.cfg.theme_index)
+        # Row 1: Theme Swatches
+        self._text(g, "THEME", x, y, 58.0, 24.0, "tiny", 0x8CEBEBF5, "left")
+        tx = x + 60.0
+        sw_w = (w - 60.0 - (len(THEMES) - 1) * 6.0) / len(THEMES)
+        for i, t in enumerate(THEMES):
+            sx = tx + i * (sw_w + 6.0)
+            self._add_hit(sx, y, sw_w, 24.0, "theme", i)
+            sel = (st.cfg.theme_index == i)
+            self._fill_rrect(g, sx, y, sw_w, 24.0, 8.5, 0x28FFFFFF if sel else 0x13FFFFFF)
+            self._stroke_rrect(g, sx, y, sw_w, 24.0, 8.5, t.accent if sel else 0x1CFFFFFF, 1.3 if sel else 1.0)
+            self._fill_circle(g, sx + 10.0, y + 12.0, 3.8, t.accent)
+            self._text(g, t.name, sx + 18.0, y, sw_w - 20.0, 24.0, "smallb", 0xFFFFFFFF, "left")
+
+        # Row 2: 6 Position Presets
+        py_pos = y + 30.0
+        self._text(g, "POSITION", x, py_pos, 58.0, 24.0, "tiny", 0x8CEBEBF5, "left")
+        pw_pos = (w - 60.0 - (len(POSITIONS) - 1) * 5.0) / len(POSITIONS)
+        for i, (pkey, plabel) in enumerate(POSITIONS):
+            px = tx + i * (pw_pos + 5.0)
+            self._add_hit(px, py_pos, pw_pos, 24.0, "position", i)
+            sel = (st.cfg.position == pkey)
+            hov = (st.hover_id == "position" and st.hover_index == i)
+            self._fill_rrect(g, px, py_pos, pw_pos, 24.0, 8.5,
+                             th.accent_soft if sel else (0x22FFFFFF if hov else 0x12FFFFFF))
+            self._stroke_rrect(g, px, py_pos, pw_pos, 24.0, 8.5,
+                               th.accent if sel else 0x1AFFFFFF, 1.2 if sel else 1.0)
+            self._text(g, plabel, px, py_pos, pw_pos, 24.0, "smallb",
+                       th.accent if sel else 0xE6FFFFFF, "center")
+
+        # Row 3: Weather Location (Precise City or Auto)
+        py_loc = y + 60.0
+        self._text(g, "LOCATION", x, py_loc, 58.0, 24.0, "tiny", 0x8CEBEBF5, "left")
+        cur_city = st.cfg.weather_city if st.cfg.weather_city else (
+            f"Auto ({st.weather.city})" if (st.weather and st.weather.valid and st.weather.city) else "Auto (IP)"
+        )
+        loc_box_w = w - 60.0 - 134.0
+        self._fill_rrect(g, tx, py_loc, loc_box_w, 24.0, 8.5, 0x0FFFFFFF)
+        self._text(g, cur_city, tx + 10.0, py_loc, loc_box_w - 14.0, 24.0, "smallb", 0xF0FFFFFF, "left")
+
+        set_x = tx + loc_box_w + 6.0
+        self._add_hit(set_x, py_loc, 70.0, 24.0, "set_city")
+        self._fill_rrect(g, set_x, py_loc, 70.0, 24.0, 8.5,
+                         th.accent_soft if st.hover_id == "set_city" else 0x18FFFFFF)
+        self._stroke_rrect(g, set_x, py_loc, 70.0, 24.0, 8.5, _with_alpha(th.accent, 0.55), 1.0)
+        self._text(g, "Set City", set_x, py_loc, 70.0, 24.0, "smallb", th.accent, "center")
+
+        auto_x = set_x + 76.0
+        self._add_hit(auto_x, py_loc, 52.0, 24.0, "auto_city")
+        is_auto = not bool(st.cfg.weather_city)
+        self._fill_rrect(g, auto_x, py_loc, 52.0, 24.0, 8.5,
+                         0x26FFFFFF if st.hover_id == "auto_city" else (0x1AFFFFFF if is_auto else 0x10FFFFFF))
+        self._text(g, "Auto", auto_x, py_loc, 52.0, 24.0, "smallb", 0xFFFFFFFF if is_auto else 0xA8EBEBF5, "center")
+
+        # Rows 4..6: 6 Essential Toggles (2 columns x 3 rows)
+        toggles = (
+            ("Launch at Startup", st.cfg.launch_at_startup),
+            ("Hide in Fullscreen Apps", st.cfg.hide_in_fullscreen),
+            ("Wi-Fi Activity Idle Slide", st.cfg.show_wifi_slide),
+            ("CPU & RAM Idle Slide", st.cfg.show_stats_slide),
+            ("Wi-Fi & Hardware HUDs", st.cfg.net_toasts and st.cfg.hud_toasts),
+            ("Dock to Top Edge (Notch)", st.cfg.dock_to_top),
+        )
+        col_w = (w - 12.0) * 0.5
+        ry0 = y + 92.0
+        for i, (lbl, val) in enumerate(toggles):
+            r, c = divmod(i, 2)
+            rx, ry = x + c * (col_w + 12.0), ry0 + r * 28.0
+            self._add_hit(rx, ry, col_w, 23.0, "toggle", i)
+            hov = (st.hover_id == "toggle" and st.hover_index == i)
+            self._fill_rrect(g, rx, ry, col_w, 23.0, 8.0, 0x1CFFFFFF if hov else 0x0EFFFFFF)
+            self._text(g, lbl, rx + 10.0, ry, col_w - 46.0, 23.0, "small", 0xEAFFFFFF, "left")
+
+            sw_x, sw_cy = rx + col_w - 36.0, ry + 11.5
+            self._fill_rrect(g, sw_x, sw_cy - 7.0, 28.0, 14.0, 7.0, th.accent if val else 0x2EFFFFFF)
+            kx = (sw_x + 20.0) if val else (sw_x + 8.0)
+            self._fill_circle(g, kx, sw_cy, 5.2, 0xFFFFFFFF)
+
+    # ---------- Master Render & Present ----------
+    def render_and_present(self, hwnd: int, win_x: int, win_y: int, st: RenderState) -> bool:
+        if not self._mem_dc.value or not self._dib.value:
+            return False
+        self._hits.clear()
+
+        g = ctypes.c_void_p()
+        if gdiplus.GdipCreateFromHDC(self._mem_dc, ctypes.byref(g)) != 0 or not g.value:
+            return False
+        try:
+            gdiplus.GdipGraphicsClear(g, 0x00000000)  # Alpha=0 outside pill => click-through!
+            gdiplus.GdipSetSmoothingMode(g, 4)        # SmoothingModeAntiAlias
+            gdiplus.GdipSetTextRenderingHint(g, 4)    # TextRenderingHintAntiAliasGridFit
+            gdiplus.GdipSetPixelOffsetMode(g, 4)      # PixelOffsetModeHalf
+            gdiplus.GdipScaleWorldTransform(g, ctypes.c_float(self._dpi_scale), ctypes.c_float(self._dpi_scale), 0)
+
+            pos = st.position or "top_center"
+            pw, ph, pr = st.pill_w, st.pill_h, st.pill_r
+            if pos.endswith("_left"):
+                px = 18.0
+            elif pos.endswith("_right"):
+                px = self.CANVAS_W - pw - 18.0
+            else:
+                px = (self.CANVAS_W - pw) * 0.5
+
+            is_bottom = pos.startswith("bottom_")
+            flat_top = st.dock_to_top and not is_bottom
+            if is_bottom:
+                py = self.CANVAS_H - ph - 12.0
+            else:
+                py = 0.0 if flat_top else st.pill_top
+            self._last_pill = (px, py, pw, ph)
+
+            self._draw_shell(g, st, px, py, pw, ph, pr)
+
+            # Clip contents cleanly to pill capsule
+            cp = self._make_rrect_path(px, py, pw, ph, pr, flat_top)
+            gdiplus.GdipSetClipPath(g, cp, 0)
+            if st.mode == "idle":
+                self._draw_idle(g, st, px, py, pw, ph)
+            elif st.mode == "compact":
+                self._draw_compact(g, st, px, py, pw, ph)
+            elif st.mode == "toast":
+                self._draw_toast(g, st, px, py, pw, ph)
+            elif st.mode == "peek":
+                self._draw_peek(g, st, px, py, pw, ph)
+            elif st.mode == "expanded":
+                self._draw_expanded(g, st, px, py, pw, ph)
+            gdiplus.GdipResetClip(g)
+            gdiplus.GdipDeletePath(cp)
+
+            self._add_hit(px, py, pw, ph, "pill_body")
+        finally:
+            gdiplus.GdipDeleteGraphics(g)
+
+        pt_src = wt.POINT(0, 0)
+        pt_dst = wt.POINT(win_x, win_y)
+        sz_wnd = wt.SIZE(self._surf_w, self._surf_h)
+        bf = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
+        return bool(user32.UpdateLayeredWindow(
+            ctypes.c_void_p(hwnd), None, ctypes.byref(pt_dst), ctypes.byref(sz_wnd),
+            self._mem_dc, ctypes.byref(pt_src), 0, ctypes.byref(bf), 2))  # ULW_ALPHA=2

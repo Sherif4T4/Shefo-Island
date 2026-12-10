@@ -1,0 +1,1110 @@
+from __future__ import annotations
+import ctypes
+import ctypes.wintypes as wt
+import math
+import os
+import time
+from typing import List, Optional
+
+from .config import (
+    AppConfig, POSITIONS, QuickApp, ShelfItem, get_icon_path, get_theme,
+    load_config, save_config, set_startup_enabled,
+)
+from .renderer import RenderState, SpringVal, TimerState, ToastState, UiRenderer
+from .telemetry import MediaState, SystemTelemetry, TelemetryManager, WeatherData
+
+
+user32 = ctypes.WinDLL("user32")
+gdi32 = ctypes.WinDLL("gdi32")
+shell32 = ctypes.WinDLL("shell32")
+kernel32 = ctypes.WinDLL("kernel32")
+comdlg32 = ctypes.WinDLL("comdlg32")
+ole32 = ctypes.WinDLL("ole32")
+
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+# Explicit 64-bit safe prototypes
+user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.DefWindowProcW.restype = LRESULT
+user32.CreateWindowExW.argtypes = [
+    wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID
+]
+user32.CreateWindowExW.restype = wt.HWND
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+user32.AddClipboardFormatListener.argtypes = [wt.HWND]
+user32.RemoveClipboardFormatListener.argtypes = [wt.HWND]
+user32.SetCapture.argtypes = [wt.HWND]
+user32.ReleaseCapture.argtypes = []
+user32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.LoadImageW.restype = wt.HANDLE
+user32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+user32.LoadCursorW.restype = wt.HANDLE
+user32.SetCursor.argtypes = [wt.HANDLE]
+user32.CreatePopupMenu.restype = wt.HMENU
+user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+user32.TrackPopupMenu.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND, ctypes.c_void_p]
+user32.DestroyMenu.argtypes = [wt.HMENU]
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.GetKeyState.argtypes = [ctypes.c_int]
+user32.GetKeyState.restype = ctypes.c_short
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.OpenClipboard.argtypes = [wt.HWND]
+user32.GetClipboardData.argtypes = [wt.UINT]
+user32.GetClipboardData.restype = wt.HANDLE
+user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+user32.EmptyClipboard.argtypes = []
+user32.CloseClipboard.argtypes = []
+user32.MessageBeep.argtypes = [wt.UINT]
+user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+user32.MonitorFromPoint.restype = wt.HMONITOR
+
+kernel32.GlobalLock.argtypes = [wt.HANDLE]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [wt.HANDLE]
+kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = wt.HANDLE
+kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wt.HINSTANCE
+
+shell32.DragAcceptFiles.argtypes = [wt.HWND, wt.BOOL]
+shell32.DragQueryFileW.argtypes = [wt.HANDLE, wt.UINT, wt.LPWSTR, wt.UINT]
+shell32.DragQueryFileW.restype = wt.UINT
+shell32.DragFinish.argtypes = [wt.HANDLE]
+shell32.ShellExecuteW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_int]
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.UINT), ("style", wt.UINT), ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON), ("hCursor", wt.HANDLE),
+        ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
+        ("lpszClassName", wt.LPCWSTR), ("hIconSm", wt.HICON),
+    ]
+
+
+class TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("dwFlags", wt.DWORD), ("hwndTrack", wt.HWND), ("dwHoverTime", wt.DWORD)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT), ("uFlags", wt.UINT),
+        ("uCallbackMessage", wt.UINT), ("hIcon", wt.HICON), ("szTip", ctypes.c_wchar * 128),
+        ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", ctypes.c_wchar * 256),
+        ("uVersion", wt.UINT), ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", wt.DWORD),
+        ("guidItem", GUID), ("hBalloonIcon", wt.HICON),
+    ]
+
+
+class OPENFILENAMEW(ctypes.Structure):
+    _fields_ = [
+        ("lStructSize", wt.DWORD), ("hwndOwner", wt.HWND), ("hInstance", wt.HINSTANCE),
+        ("lpstrFilter", wt.LPCWSTR), ("lpstrCustomFilter", wt.LPWSTR), ("nMaxCustFilter", wt.DWORD),
+        ("nFilterIndex", wt.DWORD), ("lpstrFile", wt.LPWSTR), ("nMaxFile", wt.DWORD),
+        ("lpstrFileTitle", wt.LPWSTR), ("nMaxFileTitle", wt.DWORD), ("lpstrInitialDir", wt.LPCWSTR),
+        ("lpstrTitle", wt.LPCWSTR), ("Flags", wt.DWORD), ("nFileOffset", wt.WORD),
+        ("nFileExtension", wt.WORD), ("lpstrDefExt", wt.LPCWSTR), ("lCustData", wt.LPARAM),
+        ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", wt.LPCWSTR),
+        ("pvReserved", ctypes.c_void_p), ("dwReserved", wt.DWORD), ("FlagsEx", wt.DWORD),
+    ]
+
+
+user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+user32.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
+user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
+shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+comdlg32.GetOpenFileNameW.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
+
+# Window messages & IDs
+WM_DESTROY = 0x0002
+WM_DISPLAYCHANGE = 0x007E
+WM_COMMAND = 0x0111
+WM_TIMER = 0x0113
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_DROPFILES = 0x0233
+WM_MOUSELEAVE = 0x02A3
+WM_DPICHANGED = 0x02E0
+WM_HOTKEY = 0x0312
+WM_CLIPBOARDUPDATE = 0x031D
+WM_APP_TRAY = 0x8000 + 20
+WM_APP_WEATHER = 0x8000 + 21
+WM_APP_WAKE = 0x8000 + 22
+
+TIMER_POLL_1S = 1
+TIMER_FAST_250 = 2
+TIMER_ANIM = 3
+TIMER_CLICK_OUT = 4
+HOTKEY_TOGGLE = 1001
+
+IDM_EXPAND = 2001
+IDM_VISIBLE = 2002
+IDM_CENTER = 2003
+IDM_STARTUP = 2004
+IDM_EXIT = 2005
+IDM_POS_BASE = 2100
+
+
+def _signed_loword(lp: int) -> int:
+    v = lp & 0xFFFF
+    return v - 0x10000 if v >= 0x8000 else v
+
+
+def _signed_hiword(lp: int) -> int:
+    v = (lp >> 16) & 0xFFFF
+    return v - 0x10000 if v >= 0x8000 else v
+
+
+class IslandApp:
+    def __init__(self) -> None:
+        self.cfg: AppConfig = load_config()
+        self.tel = TelemetryManager()
+        self.ui = UiRenderer()
+
+        self.hwnd: int = 0
+        self.hinst: int = kernel32.GetModuleHandleW(None)
+        self.hicon: int = 0
+        self._tray_added = False
+        self._wndproc_ref = WNDPROC(self._wnd_proc)
+
+        self.sys = SystemTelemetry()
+        self.media = MediaState()
+        self.weather = WeatherData()
+        self.toast = ToastState()
+        self.timer = TimerState()
+        self.clips: List[str] = []
+
+        self.mode = "idle"
+        self.tab = 0
+        self.user_hidden = False
+        self.fs_hidden = False
+        self.expanded = False
+        self.pinned = False
+        self.hovering = False
+        self.tracking_mouse = False
+        self.apps_edit = False
+
+        self.idle_slide = 0
+        self.slide_sec = 0
+        self.toast_until = 0.0
+        self.peek_until = 0.0
+        self.hover_expand_at = 0.0
+        self.hover_collapse_at = 0.0
+
+        # Previous telemetry states for change toasts
+        self._has_prev_net = False
+        self._prev_link = "none"
+        self._prev_inet = False
+        self._prev_ssid = ""
+        self._net_down_at = 0.0
+
+        self._has_prev_batt = False
+        self._prev_charging = False
+        self._low_batt_warned = False
+
+        self._prev_vol = -1.0
+        self._prev_muted = False
+        self._prev_caps = False
+        self._prev_num = False
+        self._ignore_next_clip = False
+        self._last_peek_key = ""
+        self._weather_sec = 0
+
+        # Springs
+        self.sp_w = SpringVal(266.0)
+        self.sp_h = SpringVal(34.0)
+        self.sp_r = SpringVal(17.0)
+        self.anim_running = False
+        self.last_anim_t = time.monotonic()
+        self.anim_time = 0.0
+
+        # Interaction state
+        self.hover_id = ""
+        self.hover_index = -1
+        self.dragging_vol = False
+        self.dragging_pos = False
+        self.drag_start_x = 0
+        self.drag_start_y = 0
+        self.drag_start_off_x = 0
+        self.drag_start_off_y = 0
+        self.drag_moved = False
+        self._click_out_watching = False
+        self._prev_mouse_down = False
+
+        self.dpi_scale = 1.0
+        self.win_x = 0
+        self.win_y = 0
+
+    def init(self) -> bool:
+        ico_path = get_icon_path()
+        if os.path.exists(ico_path):
+            self.hicon = user32.LoadImageW(None, ico_path, 1, 32, 32, 0x0010) or 0  # IMAGE_ICON, LR_LOADFROMFILE
+
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = self.hinst
+        wc.hIcon = self.hicon
+        wc.hIconSm = self.hicon
+        wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))  # IDC_ARROW
+        wc.lpszClassName = "ShefoIslandWindowClass"
+        if not user32.RegisterClassExW(ctypes.byref(wc)):
+            return False
+
+        hdc = user32.GetDC(None)
+        dpi = gdi32.GetDeviceCaps(hdc, 88) if hdc else 96  # LOGPIXELSX
+        if hdc:
+            user32.ReleaseDC(None, hdc)
+        self.dpi_scale = max(1.0, dpi / 96.0)
+
+        w = int(math.ceil(UiRenderer.CANVAS_W * self.dpi_scale))
+        h = int(math.ceil(UiRenderer.CANVAS_H * self.dpi_scale))
+
+        # WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        ex_style = 0x00080000 | 0x00000008 | 0x00000080 | 0x08000000
+        self.hwnd = user32.CreateWindowExW(
+            ex_style, "ShefoIslandWindowClass", "Shefo Island", 0x80000000,  # WS_POPUP
+            0, 0, w, h, None, None, self.hinst, None)
+        if not self.hwnd:
+            return False
+
+        if not self.ui.init(self.dpi_scale):
+            return False
+
+        self._update_window_pos()
+
+        shell32.DragAcceptFiles(self.hwnd, True)
+        user32.AddClipboardFormatListener(self.hwnd)
+        user32.RegisterHotKey(self.hwnd, HOTKEY_TOGGLE, 0x0002 | 0x0001, ord("I"))  # Ctrl+Alt+I
+        self._add_tray_icon()
+
+        self._prev_caps = bool(user32.GetKeyState(0x14) & 1)
+        self._prev_num = bool(user32.GetKeyState(0x90) & 1)
+        self._prev_vol, self._prev_muted = self.tel.get_volume()
+
+        # Immediate first telemetry snapshot
+        self.tel.poll_fast(self.sys)
+        self.media = self.tel.poll_media()
+        self._has_prev_net = True
+        self._prev_link = self.sys.net.link_type
+        self._prev_inet = self.sys.net.internet_connected
+        self._prev_ssid = self.sys.net.ssid
+        if self.sys.has_battery:
+            self._has_prev_batt = True
+            self._prev_charging = self.sys.battery_charging
+
+        self.tel.refresh_weather_async(self.cfg.weather_city, on_ready=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
+
+        user32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+        self._render_now()
+
+        user32.SetTimer(self.hwnd, TIMER_POLL_1S, 1000, None)
+        user32.SetTimer(self.hwnd, TIMER_FAST_250, 220, None)
+        return True
+
+    def run(self) -> int:
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        return int(msg.wParam)
+
+    def shutdown(self) -> None:
+        if self.hwnd:
+            user32.KillTimer(self.hwnd, TIMER_POLL_1S)
+            user32.KillTimer(self.hwnd, TIMER_FAST_250)
+            user32.KillTimer(self.hwnd, TIMER_ANIM)
+            user32.KillTimer(self.hwnd, TIMER_CLICK_OUT)
+            user32.UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE)
+            user32.RemoveClipboardFormatListener(self.hwnd)
+            self._remove_tray_icon()
+        self.tel.shutdown()
+        self.ui.shutdown()
+
+    def _update_window_pos(self) -> None:
+        mon = user32.MonitorFromPoint(wt.POINT(0, 0), 1)  # MONITOR_DEFAULTTOPRIMARY
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        user32.GetMonitorInfoW(mon, ctypes.byref(mi))
+
+        w = int(math.ceil(UiRenderer.CANVAS_W * self.dpi_scale))
+        h = int(math.ceil(UiRenderer.CANVAS_H * self.dpi_scale))
+        mon_w = mi.rcMonitor.right - mi.rcMonitor.left
+        pos = self.cfg.position or "top_center"
+
+        if pos.endswith("_left"):
+            base_x = mi.rcWork.left
+        elif pos.endswith("_right"):
+            base_x = mi.rcWork.right - w
+        else:
+            base_x = mi.rcMonitor.left + (mon_w - w) // 2
+
+        off_px = round(self.cfg.offset_x * self.dpi_scale)
+        off_py = round(self.cfg.offset_y * self.dpi_scale)
+        base_y = (mi.rcWork.bottom - h) if pos.startswith("bottom_") else mi.rcMonitor.top
+
+        min_x = mi.rcMonitor.left - int(18.0 * self.dpi_scale)
+        max_x = mi.rcMonitor.right - w + int(18.0 * self.dpi_scale)
+        min_y = mi.rcMonitor.top
+        max_y = max(min_y, mi.rcWork.bottom - int(44.0 * self.dpi_scale))
+
+        final_x = max(min_x, min(max_x, base_x + off_px))
+        final_y = max(min_y, min(max_y, base_y + off_py))
+        self.cfg.offset_x = round((final_x - base_x) / self.dpi_scale)
+        self.cfg.offset_y = round((final_y - base_y) / self.dpi_scale)
+        self.win_x = final_x
+        self.win_y = final_y
+
+    def _sync_click_out_watcher(self) -> None:
+        want = bool(self.expanded and not self.pinned and self.hwnd)
+        if want and not self._click_out_watching:
+            self._click_out_watching = True
+            self._prev_mouse_down = bool((user32.GetAsyncKeyState(0x01) & 0x8000) or (user32.GetAsyncKeyState(0x02) & 0x8000))
+            user32.SetTimer(self.hwnd, TIMER_CLICK_OUT, 40, None)
+        elif not want and self._click_out_watching:
+            self._click_out_watching = False
+            user32.KillTimer(self.hwnd, TIMER_CLICK_OUT)
+
+    def _tick_click_out(self) -> None:
+        if not self.expanded or self.pinned or self.dragging_vol or self.dragging_pos:
+            self._sync_click_out_watcher()
+            return
+        down = bool((user32.GetAsyncKeyState(0x01) & 0x8000) or (user32.GetAsyncKeyState(0x02) & 0x8000))
+        if down and not self._prev_mouse_down:
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            px, py, pw, ph = self.ui.get_last_pill()
+            left = self.win_x + px * self.dpi_scale
+            top = self.win_y + py * self.dpi_scale
+            right = left + pw * self.dpi_scale
+            bottom = top + ph * self.dpi_scale
+            if not (left <= pt.x <= right and top <= pt.y <= bottom):
+                self.expanded = False
+                self.apps_edit = False
+                self.hover_expand_at = 0.0
+                self.hover_collapse_at = 0.0
+                self._sync_click_out_watcher()
+                self._compute_targets()
+                self._start_anim()
+        self._prev_mouse_down = down
+
+    def _compute_targets(self) -> None:
+        now = time.monotonic()
+        has_toast = bool(self.toast.kind and now < self.toast_until)
+        has_peek = bool(self.media.has_media and now < self.peek_until)
+        has_compact = bool((self.media.has_media and self.media.is_playing) or self.timer.running)
+
+        self._sync_click_out_watcher()
+        if self.expanded or self.pinned:
+            self.mode = "expanded"
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 584.0, 256.0, 28.0
+        elif has_toast:
+            self.mode = "toast"
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 356.0, 38.0, 19.0
+        elif has_peek:
+            self.mode = "peek"
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 416.0, 82.0, 26.0
+        elif has_compact:
+            self.mode = "compact"
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 326.0, 34.0, 17.0
+        else:
+            self.mode = "idle"
+            self.sp_w.target = 292.0 if self.idle_slide == 1 else 266.0
+            self.sp_h.target = 34.0
+            self.sp_r.target = 17.0
+
+    def _start_anim(self) -> None:
+        if not self.anim_running and self.hwnd:
+            self.anim_running = True
+            self.last_anim_t = time.monotonic()
+            user32.SetTimer(self.hwnd, TIMER_ANIM, 16, None)
+
+    def _stop_anim(self) -> None:
+        if self.anim_running and self.hwnd:
+            self.anim_running = False
+            user32.KillTimer(self.hwnd, TIMER_ANIM)
+
+    def _show_toast(self, kind: str, title: str, val: str, progress: float, accent: int, dur_sec: float) -> None:
+        self.toast = ToastState(kind, title, val, progress, accent)
+        self.toast_until = time.monotonic() + dur_sec
+        self._compute_targets()
+        self._start_anim()
+
+    def _render_now(self) -> None:
+        if self.user_hidden or self.fs_hidden:
+            if user32.IsWindowVisible(self.hwnd):
+                user32.ShowWindow(self.hwnd, 0)  # SW_HIDE
+            return
+        if not user32.IsWindowVisible(self.hwnd):
+            user32.ShowWindow(self.hwnd, 4)
+
+        vol, muted = self.tel.get_volume()
+        st = RenderState(
+            mode=self.mode,
+            tab=self.tab,
+            pinned=self.pinned,
+            apps_edit=self.apps_edit,
+            idle_slide=self.idle_slide,
+            anim_time=self.anim_time,
+            pill_w=self.sp_w.cur,
+            pill_h=self.sp_h.cur,
+            pill_r=self.sp_r.cur,
+            pill_top=6.0,
+            dock_to_top=self.cfg.dock_to_top,
+            position=self.cfg.position,
+            hover_id=self.hover_id,
+            hover_index=self.hover_index,
+            cfg=self.cfg,
+            sys=self.sys,
+            media=self.media,
+            weather=self.weather,
+            toast=self.toast,
+            timer=self.timer,
+            clips=self.clips,
+            volume_pct=vol,
+            muted=muted,
+        )
+        self.ui.render_and_present(self.hwnd, self.win_x, self.win_y, st)
+
+    def _tick_anim(self) -> None:
+        now = time.monotonic()
+        dt = max(0.004, min(0.040, now - self.last_anim_t))
+        self.last_anim_t = now
+        self.anim_time += dt
+
+        if self.hover_expand_at > 0 and now >= self.hover_expand_at:
+            self.hover_expand_at = 0.0
+            if self.hovering and not self.expanded:
+                self.expanded = True
+        if self.hover_collapse_at > 0 and now >= self.hover_collapse_at:
+            self.hover_collapse_at = 0.0
+            if not self.hovering and not self.pinned and not self.dragging_vol and not self.dragging_pos:
+                self.expanded = False
+                self.apps_edit = False
+
+        if self.toast.kind and now >= self.toast_until:
+            self.toast.kind = ""
+
+        # Sample real audio peak while equalizer is visible for smooth real-time reaction!
+        eq_active = bool(self.media.has_media and self.media.is_playing and
+                         (self.mode in ("compact", "peek") or (self.mode == "expanded" and self.tab == 0)))
+        if eq_active:
+            self.media.audio_peak = self.tel.get_audio_peak()
+
+        self._compute_targets()
+        mw = self.sp_w.step(dt)
+        mh = self.sp_h.step(dt)
+        mr = self.sp_r.step(dt)
+
+        pending = (self.hover_expand_at > 0 or self.hover_collapse_at > 0 or
+                   bool(self.toast.kind) or now < self.peek_until)
+
+        self._render_now()
+        if not (mw or mh or mr or eq_active or pending):
+            self._stop_anim()
+
+    def _tick_fast_250(self) -> None:
+        # Fast responsive check for Volume keys and CapsLock/NumLock HUDs (< 0.05ms!)
+        vol, muted = self.tel.get_volume()
+        if self._prev_vol >= 0.0 and not self.dragging_vol:
+            if abs(vol - self._prev_vol) >= 0.8 or muted != self._prev_muted:
+                if self.cfg.hud_toasts:
+                    pct = 0 if muted else round(vol)
+                    ac = 0xFFFF453A if muted else get_theme(self.cfg.theme_index).accent
+                    self._show_toast("volume", "Muted" if muted else "Volume", f"{pct}%", pct / 100.0, ac, 1.8)
+                elif self.expanded and self.tab == 0:
+                    self._render_now()
+        self._prev_vol, self._prev_muted = vol, muted
+
+        caps = bool(user32.GetKeyState(0x14) & 1)
+        num = bool(user32.GetKeyState(0x90) & 1)
+        if self.cfg.hud_toasts:
+            if caps != self._prev_caps:
+                self._show_toast("lock", "Caps Lock", "ON" if caps else "OFF", -1.0,
+                                 0xFF38BDF8 if caps else 0xFF94A3B8, 1.5)
+            elif num != self._prev_num:
+                self._show_toast("lock", "Num Lock", "ON" if num else "OFF", -1.0,
+                                 0xFF38BDF8 if num else 0xFF94A3B8, 1.5)
+        self._prev_caps, self._prev_num = caps, num
+
+    def _tick_1s(self) -> None:
+        # 1. Fullscreen hide
+        fs = bool(self.cfg.hide_in_fullscreen and not self.expanded and TelemetryManager.is_foreground_fullscreen(self.hwnd))
+        if fs != self.fs_hidden:
+            self.fs_hidden = fs
+            self._render_now()
+
+        # 2. Poll CPU, RAM, Battery, Privacy, LIVE Wi-Fi Activity, and Media!
+        self.tel.poll_fast(self.sys)
+        self.media = self.tel.poll_media()
+
+        if self.media.has_media and self.media.is_playing and self.media.title:
+            key = f"{self.media.app_name}|{self.media.title}"
+            if key != self._last_peek_key:
+                self._last_peek_key = key
+                if not self.expanded and self.media.app_name != "Audio":
+                    self.peek_until = time.monotonic() + 3.0
+                    self._start_anim()
+
+        # 3. Wi-Fi / Network change toasts
+        if self.cfg.net_toasts and self._has_prev_net:
+            n = self.sys.net
+            if self._prev_inet and not n.internet_connected:
+                self._net_down_at = time.monotonic()
+                self._show_toast("wifi_off", "Wi-Fi disconnected" if n.link_type == "none" else "Internet lost",
+                                 "Offline", -1.0, 0xFFFF453A, 4.0)
+            elif not self._prev_inet and n.internet_connected:
+                sub = n.ssid or ("Wi-Fi" if n.link_type == "wifi" else "Ethernet")
+                if self._net_down_at > 0:
+                    sec = int(time.monotonic() - self._net_down_at)
+                    sub = f"after {sec}s" if sec < 60 else f"after {sec // 60}m"
+                    self._net_down_at = 0.0
+                self._show_toast("wifi_on", "Back online", sub, -1.0, 0xFF30D158, 3.5)
+            elif n.link_type == "wifi" and n.internet_connected and (self._prev_link != "wifi" or (n.ssid and n.ssid != self._prev_ssid)):
+                self._show_toast("wifi_on", "Connected to Wi-Fi", n.ssid, -1.0, 0xFF30D158, 3.2)
+        self._has_prev_net = True
+        self._prev_link = self.sys.net.link_type
+        self._prev_inet = self.sys.net.internet_connected
+        self._prev_ssid = self.sys.net.ssid
+
+        # 4. Battery HUD toasts
+        if self.cfg.hud_toasts and self.sys.has_battery:
+            if self._has_prev_batt and self.sys.battery_charging != self._prev_charging:
+                self._show_toast("battery", "Charging" if self.sys.battery_charging else "On Battery",
+                                 f"{self.sys.battery_pct}%", self.sys.battery_pct / 100.0,
+                                 0xFF30D158 if self.sys.battery_charging else 0xFF38BDF8, 2.8)
+            if not self.sys.battery_charging and self.sys.battery_pct <= 20 and not self._low_batt_warned:
+                self._low_batt_warned = True
+                self._show_toast("battery", "Low Battery", f"{self.sys.battery_pct}%",
+                                 self.sys.battery_pct / 100.0, 0xFFFF453A, 4.0)
+            elif self.sys.battery_pct > 25 or self.sys.battery_charging:
+                self._low_batt_warned = False
+            self._has_prev_batt = True
+            self._prev_charging = self.sys.battery_charging
+
+        # 5. Timer / Focus countdown
+        if self.timer.running and self.timer.remaining_sec > 0:
+            self.timer.remaining_sec -= 1
+            if self.timer.remaining_sec == 0:
+                user32.MessageBeep(0x00000040)
+                if self.timer.focus_mode and not self.timer.on_break:
+                    self.timer.on_break = True
+                    self.timer.total_sec = 5 * 60
+                    self.timer.remaining_sec = 5 * 60
+                    self._show_toast("timer_done", "Focus Complete!", "5m Break started", -1.0, 0xFF30D158, 4.5)
+                else:
+                    self.timer.running = False
+                    self.timer.on_break = False
+                    self._show_toast("timer_done", "Timer Finished!", "00:00", -1.0, 0xFFFF9F0A, 4.5)
+
+        # 6. Auto-cycle idle slides every 5 seconds (Clock -> Wi-Fi Activity -> CPU/RAM)
+        if self.mode == "idle":
+            self.slide_sec += 1
+            if self.slide_sec >= 5:
+                self.slide_sec = 0
+                slides = [0]
+                if self.cfg.show_wifi_slide:
+                    slides.append(1)
+                if self.cfg.show_stats_slide:
+                    slides.append(2)
+                idx = (slides.index(self.idle_slide) + 1) % len(slides) if self.idle_slide in slides else 0
+                self.idle_slide = slides[idx]
+                self._compute_targets()
+                self._start_anim()
+
+        # 7. Refresh weather every 30 min
+        self._weather_sec += 1
+        if self._weather_sec >= 1800:
+            self._weather_sec = 0
+            self.tel.refresh_weather_async(self.cfg.weather_city, on_ready=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
+
+        self._compute_targets()
+        if self.media.has_media and self.media.is_playing and (self.mode in ("compact", "peek") or (self.mode == "expanded" and self.tab == 0)):
+            self._start_anim()
+        elif not self.anim_running:
+            self._render_now()
+
+    # ---------- Mouse & Drag ----------
+    def _on_mouse_move(self, px: int, py: int) -> None:
+        if not self.tracking_mouse:
+            tme = TRACKMOUSEEVENT(ctypes.sizeof(TRACKMOUSEEVENT), 2, self.hwnd, 0)  # TME_LEAVE
+            user32.TrackMouseEvent(ctypes.byref(tme))
+            self.tracking_mouse = True
+
+        dx, dy = px / self.dpi_scale, py / self.dpi_scale
+
+        if self.dragging_pos:
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            dx_p = pt.x - self.drag_start_x
+            dy_p = pt.y - self.drag_start_y
+            if abs(dx_p) > 4 or abs(dy_p) > 4:
+                self.drag_moved = True
+            self.cfg.offset_x = self.drag_start_off_x + round(dx_p / self.dpi_scale)
+            self.cfg.offset_y = self.drag_start_off_y + round(dy_p / self.dpi_scale)
+            self._update_window_pos()
+            self._render_now()
+            return
+
+        if self.dragging_vol:
+            px0, _, pw, _ = self.ui.get_last_pill()
+            left = px0 + 16.0 + 4.0 + 104.0 + 18.0 + 110.0 + 34.0 + 26.0
+            right = px0 + pw - 16.0 - 38.0
+            frac = max(0.0, min(1.0, (dx - left) / max(10.0, right - left)))
+            self.tel.set_volume(frac * 100.0)
+            self._render_now()
+            return
+
+        hit = self.ui.hit_test(dx, dy)
+        inside = hit is not None
+        now = time.monotonic()
+
+        if inside:
+            self.hovering = True
+            self.hover_collapse_at = 0.0
+            if not self.expanded and self.hover_expand_at == 0.0:
+                self.hover_expand_at = now + 0.18
+                self._start_anim()
+        else:
+            self.hovering = False
+            self.hover_expand_at = 0.0
+            if self.expanded and not self.pinned and self.hover_collapse_at == 0.0:
+                self.hover_collapse_at = now + 0.38
+                self._start_anim()
+
+        nid = hit.hit_id if hit else ""
+        nidx = hit.index if hit else -1
+        if nid != self.hover_id or nidx != self.hover_index:
+            self.hover_id, self.hover_index = nid, nidx
+            clickable = bool(nid and nid != "pill_body")
+            user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(32649 if clickable else 32512)))  # HAND / ARROW
+            if not self.anim_running:
+                self._render_now()
+
+    def _on_mouse_leave(self) -> None:
+        self.tracking_mouse = False
+        self.hovering = False
+        self.hover_expand_at = 0.0
+        self.hover_id, self.hover_index = "", -1
+        if self.expanded and not self.pinned and not self.dragging_vol and not self.dragging_pos:
+            self.hover_collapse_at = time.monotonic() + 0.38
+            self._start_anim()
+        elif not self.anim_running:
+            self._render_now()
+
+    def _on_mouse_down(self, px: int, py: int) -> None:
+        dx, dy = px / self.dpi_scale, py / self.dpi_scale
+        hit = self.ui.hit_test(dx, dy)
+        if not hit:
+            return
+
+        if not self.expanded or hit.hit_id == "pill_body":
+            self.dragging_pos = True
+            self.drag_moved = False
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            self.drag_start_x = pt.x
+            self.drag_start_y = pt.y
+            self.drag_start_off_x = self.cfg.offset_x
+            self.drag_start_off_y = self.cfg.offset_y
+            user32.SetCapture(self.hwnd)
+            return
+
+        hid, idx = hit.hit_id, hit.index
+        if hid == "tab":
+            self.tab = max(0, min(4, idx))
+            self.apps_edit = False
+        elif hid == "pin":
+            self.pinned = not self.pinned
+        elif hid == "settings":
+            self.tab = 4 if self.tab == 5 else 5
+        elif hid == "media_prev":
+            self.tel.media_prev()
+        elif hid == "media_toggle":
+            self.tel.media_play_pause()
+        elif hid == "media_next":
+            self.tel.media_next()
+        elif hid == "media_mute":
+            self.tel.toggle_mute()
+        elif hid == "media_vol":
+            self.dragging_vol = True
+            user32.SetCapture(self.hwnd)
+            frac = max(0.0, min(1.0, (dx - hit.x) / max(10.0, hit.w)))
+            self.tel.set_volume(frac * 100.0)
+        elif hid == "app_tile" and 0 <= idx < len(self.cfg.pinned_apps):
+            a = self.cfg.pinned_apps[idx]
+            shell32.ShellExecuteW(None, "open", a.path, a.args or None, None, 1)
+            if not self.pinned:
+                self.expanded = False
+                self._start_anim()
+        elif hid == "app_remove" and 0 <= idx < len(self.cfg.pinned_apps):
+            self.cfg.pinned_apps.pop(idx)
+            save_config(self.cfg)
+        elif hid == "app_add":
+            self._open_add_app_dialog()
+        elif hid == "app_edit":
+            self.apps_edit = not self.apps_edit
+        elif hid == "shelf_item" and 0 <= idx < len(self.cfg.shelf_items):
+            shell32.ShellExecuteW(None, "open", self.cfg.shelf_items[idx].full_path, None, None, 1)
+        elif hid == "shelf_remove" and 0 <= idx < len(self.cfg.shelf_items):
+            self.cfg.shelf_items.pop(idx)
+            save_config(self.cfg)
+        elif hid == "shelf_clear":
+            self.cfg.shelf_items.clear()
+            save_config(self.cfg)
+        elif hid == "timer_preset":
+            mins = (1, 5, 10, 25, 25)[max(0, min(4, idx))]
+            self.timer.focus_mode = (idx == 4)
+            self.timer.on_break = False
+            self.timer.total_sec = mins * 60
+            self.timer.remaining_sec = mins * 60
+            self.timer.running = True
+        elif hid == "timer_start":
+            if self.timer.remaining_sec <= 0:
+                self.timer.total_sec = self.timer.remaining_sec = 5 * 60
+                self.timer.running = True
+            else:
+                self.timer.running = not self.timer.running
+        elif hid == "timer_reset":
+            self.timer = TimerState()
+        elif hid == "clip_item" and 0 <= idx < len(self.clips):
+            self._copy_to_clipboard(self.clips[idx])
+            self._show_toast("clip", "Copied from history", "Ready to paste", -1.0, 0xFF38BDF8, 1.5)
+        elif hid == "clip_clear":
+            self.clips.clear()
+        elif hid == "theme":
+            self.cfg.theme_index = idx
+            save_config(self.cfg)
+        elif hid == "position" and 0 <= idx < len(POSITIONS):
+            self.cfg.position = POSITIONS[idx][0]
+            self.cfg.offset_x = 0
+            self.cfg.offset_y = 0
+            save_config(self.cfg)
+            self._update_window_pos()
+        elif hid == "set_city":
+            self._open_set_city_dialog()
+        elif hid == "auto_city":
+            self.cfg.weather_city = ""
+            save_config(self.cfg)
+            self.tel.refresh_weather_async("", on_ready=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
+            self._show_toast("clip", "Weather Location", "Auto (IP)", -1.0, get_theme(self.cfg.theme_index).accent, 2.0)
+        elif hid == "toggle":
+            if idx == 0:
+                self.cfg.launch_at_startup = not self.cfg.launch_at_startup
+                set_startup_enabled(self.cfg.launch_at_startup)
+            elif idx == 1:
+                self.cfg.hide_in_fullscreen = not self.cfg.hide_in_fullscreen
+            elif idx == 2:
+                self.cfg.show_wifi_slide = not self.cfg.show_wifi_slide
+            elif idx == 3:
+                self.cfg.show_stats_slide = not self.cfg.show_stats_slide
+            elif idx == 4:
+                nxt = not (self.cfg.net_toasts and self.cfg.hud_toasts)
+                self.cfg.net_toasts = nxt
+                self.cfg.hud_toasts = nxt
+            elif idx == 5:
+                self.cfg.dock_to_top = not self.cfg.dock_to_top
+            save_config(self.cfg)
+
+        self._render_now()
+
+    def _on_mouse_up(self) -> None:
+        if self.dragging_pos:
+            user32.ReleaseCapture()
+            self.dragging_pos = False
+            if self.drag_moved:
+                save_config(self.cfg)
+            elif not self.expanded:
+                self.expanded = True
+                self.hover_expand_at = 0.0
+                self._compute_targets()
+                self._start_anim()
+            return
+        if self.dragging_vol:
+            user32.ReleaseCapture()
+            self.dragging_vol = False
+
+    def _on_drop_files(self, hdrop: int) -> None:
+        count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+        added = 0
+        for i in range(count):
+            buf = ctypes.create_unicode_buffer(520)
+            if shell32.DragQueryFileW(hdrop, i, buf, 520):
+                fp = buf.value
+                if any(it.full_path.lower() == fp.lower() for it in self.cfg.shelf_items):
+                    continue
+                if os.path.exists(fp):
+                    is_dir = os.path.isdir(fp)
+                    sz = 0 if is_dir else os.path.getsize(fp)
+                    self.cfg.shelf_items.insert(0, ShelfItem(os.path.basename(fp) or fp, fp, is_dir, sz))
+                    self.cfg.shelf_items = self.cfg.shelf_items[:12]
+                    added += 1
+        shell32.DragFinish(hdrop)
+        if added > 0:
+            save_config(self.cfg)
+            self.tab = 2
+            self.expanded = True
+            self._compute_targets()
+            self._start_anim()
+
+    def _on_clipboard_update(self) -> None:
+        if self._ignore_next_clip:
+            self._ignore_next_clip = False
+            return
+        if not user32.IsClipboardFormatAvailable(13):  # CF_UNICODETEXT
+            return
+        if not user32.OpenClipboard(self.hwnd):
+            return
+        try:
+            hdata = user32.GetClipboardData(13)
+            if hdata:
+                ptr = kernel32.GlobalLock(hdata)
+                if ptr:
+                    try:
+                        s = ctypes.wstring_at(ptr)
+                    finally:
+                        kernel32.GlobalUnlock(hdata)
+                    s = " ".join(s.split()).strip()
+                    if s:
+                        s = s[:180]
+                        if s in self.clips:
+                            self.clips.remove(s)
+                        self.clips.insert(0, s)
+                        self.clips = self.clips[:10]
+                        if self.expanded and self.tab == 4:
+                            self._render_now()
+        finally:
+            user32.CloseClipboard()
+
+    def _copy_to_clipboard(self, text: str) -> None:
+        if not user32.OpenClipboard(self.hwnd):
+            return
+        try:
+            self._ignore_next_clip = True
+            user32.EmptyClipboard()
+            raw = (text + "\0").encode("utf-16-le")
+            hmem = kernel32.GlobalAlloc(0x0002, len(raw))  # GMEM_MOVEABLE
+            if hmem:
+                ptr = kernel32.GlobalLock(hmem)
+                if ptr:
+                    ctypes.memmove(ptr, raw, len(raw))
+                    kernel32.GlobalUnlock(hmem)
+                    user32.SetClipboardData(13, hmem)
+        finally:
+            user32.CloseClipboard()
+
+    def _open_add_app_dialog(self) -> None:
+        was_pinned = self.pinned
+        self.pinned = True
+        buf = ctypes.create_unicode_buffer(520)
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+        ofn.hwndOwner = self.hwnd
+        ofn.lpstrFilter = "Applications (*.exe;*.lnk)\0*.exe;*.lnk\0All Files (*.*)\0*.*\0"
+        ofn.lpstrFile = ctypes.cast(buf, wt.LPWSTR)
+        ofn.nMaxFile = 520
+        ofn.lpstrTitle = "Pin App to Shefo Island"
+        ofn.Flags = 0x00001000 | 0x00000800  # FILEMUSTEXIST | PATHMUSTEXIST
+        if comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+            fp = buf.value
+            if fp and len(self.cfg.pinned_apps) < 8:
+                name = os.path.splitext(os.path.basename(fp))[0]
+                self.cfg.pinned_apps.append(QuickApp(name, fp))
+                save_config(self.cfg)
+        self.pinned = was_pinned
+        self._render_now()
+
+    def _open_set_city_dialog(self) -> None:
+        was_pinned = self.pinned
+        self.pinned = True
+        self._sync_click_out_watcher()
+        try:
+            import tkinter as tk
+            from tkinter import simpledialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            city = simpledialog.askstring(
+                "Shefo Island — Weather Location",
+                "Enter city name for precise weather (e.g. Cairo, Alexandria, London):\nLeave blank for Auto.",
+                initialvalue=self.cfg.weather_city or (self.weather.city if self.weather.valid else ""),
+                parent=root,
+            )
+            root.destroy()
+            if city is not None:
+                self.cfg.weather_city = city.strip()
+                save_config(self.cfg)
+                self.tel.refresh_weather_async(
+                    self.cfg.weather_city,
+                    on_ready=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0),
+                )
+                lbl = self.cfg.weather_city or "Auto (IP)"
+                self._show_toast("clip", "Location Updated", lbl, -1.0, get_theme(self.cfg.theme_index).accent, 2.2)
+        except Exception:
+            pass
+        finally:
+            self.pinned = was_pinned
+            self._sync_click_out_watcher()
+            self._render_now()
+
+    def _add_tray_icon(self) -> None:
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = 0x0001 | 0x0002 | 0x0004  # NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_APP_TRAY
+        nid.hIcon = self.hicon
+        nid.szTip = "Shefo Island"
+        self._tray_added = bool(shell32.Shell_NotifyIconW(0, ctypes.byref(nid)))  # NIM_ADD
+
+    def _remove_tray_icon(self) -> None:
+        if self._tray_added:
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = self.hwnd
+            nid.uID = 1
+            shell32.Shell_NotifyIconW(2, ctypes.byref(nid))  # NIM_DELETE
+            self._tray_added = False
+
+    def _on_tray(self, lp: int) -> None:
+        if lp == WM_LBUTTONUP:
+            self.user_hidden = False
+            self.expanded = not self.expanded
+            self._compute_targets()
+            self._start_anim()
+        elif lp == 0x0205:  # WM_RBUTTONUP
+            menu = user32.CreatePopupMenu()
+            user32.AppendMenuW(menu, 0, IDM_EXPAND, "Collapse Shefo Island" if self.expanded else "Expand Shefo Island")
+            user32.AppendMenuW(menu, 0, IDM_VISIBLE, "Show Island" if self.user_hidden else "Hide Island")
+            pos_menu = user32.CreatePopupMenu()
+            for i, (pkey, plabel) in enumerate(POSITIONS):
+                user32.AppendMenuW(pos_menu, 0x0008 if self.cfg.position == pkey else 0, IDM_POS_BASE + i, plabel)
+            user32.AppendMenuW(menu, 0x0010, pos_menu, "Position")  # MF_POPUP
+            user32.AppendMenuW(menu, 0x0800, 0, None)  # MF_SEPARATOR
+            user32.AppendMenuW(menu, 0x0008 if self.cfg.launch_at_startup else 0, IDM_STARTUP, "Launch at Startup")
+            user32.AppendMenuW(menu, 0x0800, 0, None)
+            user32.AppendMenuW(menu, 0, IDM_EXIT, "Exit Shefo Island")
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(self.hwnd)
+            user32.TrackPopupMenu(menu, 0x0002, pt.x, pt.y, 0, self.hwnd, None)
+            user32.DestroyMenu(menu)
+
+    def _on_command(self, cmd: int) -> None:
+        if cmd == IDM_EXPAND:
+            self.user_hidden = False
+            self.expanded = not self.expanded
+            self._compute_targets()
+            self._start_anim()
+        elif cmd == IDM_VISIBLE:
+            self.user_hidden = not self.user_hidden
+            self._render_now()
+        elif cmd == IDM_CENTER:
+            self.cfg.offset_x = 0
+            save_config(self.cfg)
+            self._update_window_pos()
+            self._render_now()
+        elif IDM_POS_BASE <= cmd < IDM_POS_BASE + len(POSITIONS):
+            self.cfg.position = POSITIONS[cmd - IDM_POS_BASE][0]
+            self.cfg.offset_x = 0
+            self.cfg.offset_y = 0
+            save_config(self.cfg)
+            self._update_window_pos()
+            self._render_now()
+        elif cmd == IDM_STARTUP:
+            self.cfg.launch_at_startup = not self.cfg.launch_at_startup
+            set_startup_enabled(self.cfg.launch_at_startup)
+            save_config(self.cfg)
+        elif cmd == IDM_EXIT:
+            user32.PostQuitMessage(0)
+
+    def _wnd_proc(self, hwnd: int, msg: int, wp: int, lp: int) -> int:
+        try:
+            if msg == WM_TIMER:
+                if wp == TIMER_POLL_1S:
+                    self._tick_1s()
+                elif wp == TIMER_FAST_250:
+                    self._tick_fast_250()
+                elif wp == TIMER_ANIM:
+                    self._tick_anim()
+                elif wp == TIMER_CLICK_OUT:
+                    self._tick_click_out()
+                return 0
+            elif msg == WM_MOUSEMOVE:
+                self._on_mouse_move(_signed_loword(lp), _signed_hiword(lp))
+                return 0
+            elif msg == WM_MOUSELEAVE:
+                self._on_mouse_leave()
+                return 0
+            elif msg == WM_LBUTTONDOWN:
+                self._on_mouse_down(_signed_loword(lp), _signed_hiword(lp))
+                return 0
+            elif msg == WM_LBUTTONUP:
+                self._on_mouse_up()
+                return 0
+            elif msg == WM_DROPFILES:
+                self._on_drop_files(wp)
+                return 0
+            elif msg == WM_CLIPBOARDUPDATE:
+                self._on_clipboard_update()
+                return 0
+            elif msg == WM_HOTKEY and wp == HOTKEY_TOGGLE:
+                self.user_hidden = False
+                self.expanded = not self.expanded
+                self._compute_targets()
+                self._start_anim()
+                return 0
+            elif msg == WM_APP_TRAY:
+                self._on_tray(lp)
+                return 0
+            elif msg == WM_APP_WEATHER:
+                self.weather = self.tel.get_weather()
+                if not self.anim_running:
+                    self._render_now()
+                return 0
+            elif msg == WM_APP_WAKE:
+                self.user_hidden = False
+                self.fs_hidden = False
+                self.expanded = True
+                self._update_window_pos()
+                self._compute_targets()
+                self._start_anim()
+                return 0
+            elif msg == WM_COMMAND:
+                self._on_command(wp & 0xFFFF)
+                return 0
+            elif msg in (WM_DISPLAYCHANGE, WM_DPICHANGED):
+                if msg == WM_DPICHANGED:
+                    self.dpi_scale = max(1.0, ((wp >> 16) & 0xFFFF) / 96.0)
+                    self.ui.resize_for_dpi(self.dpi_scale)
+                self._update_window_pos()
+                self._render_now()
+                return 0
+            elif msg == WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            pass
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
