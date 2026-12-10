@@ -1,0 +1,97 @@
+param(
+    [string]$ArtDir = "$env:LOCALAPPDATA\ShefoIsland"
+)
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($op, $resType) {
+    if ($null -eq $op) { return $null }
+    $t = $asTaskGeneric.MakeGenericMethod($resType).Invoke($null, @($op))
+    $t.Wait(3000) | Out-Null
+    if ($t.IsCompleted -and -not $t.IsFaulted) { return $t.Result }
+    return $null
+}
+
+$mgrType   = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+$propsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType=WindowsRuntime]
+$strmType  = [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType=WindowsRuntime]
+$bufType   = [Windows.Storage.Streams.Buffer, Windows.Storage.Streams, ContentType=WindowsRuntime]
+$drType    = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType=WindowsRuntime]
+$mgr = Await ($mgrType::RequestAsync()) $mgrType
+if ($null -eq $mgr) { exit 1 }
+
+New-Item -ItemType Directory -Force -Path $ArtDir | Out-Null
+$lastArtKey = ""
+$artVer = 0
+$artPath = ""
+
+while ($true) {
+    try {
+        $sess = $mgr.GetCurrentSession()
+        if ($null -ne $sess) {
+            $pb = $sess.GetPlaybackInfo()
+            $status = [string]$pb.PlaybackStatus
+            $playing = ($status -eq 'Playing')
+            $valid = ($playing -or $status -eq 'Paused')
+            $props = Await ($sess.TryGetMediaPropertiesAsync()) $propsType
+            $title = if ($props) { [string]$props.Title } else { "" }
+            $artist = if ($props) { [string]$props.Artist } else { "" }
+            $appRaw = [string]$sess.SourceAppUserModelId
+            $tl = $sess.GetTimelineProperties()
+            $startS = if ($tl) { [double]$tl.StartTime.TotalSeconds } else { 0.0 }
+            $endS   = if ($tl) { [double]$tl.EndTime.TotalSeconds } else { 0.0 }
+            $posS   = if ($tl) { [double]$tl.Position.TotalSeconds } else { 0.0 }
+            $dur    = [Math]::Max(0.0, $endS - $startS)
+            $pos    = [Math]::Max(0.0, [Math]::Min($dur, $posS - $startS))
+
+            $key = "$appRaw|$artist|$title"
+            if ($valid -and $title -ne "" -and $key -ne $lastArtKey) {
+                $lastArtKey = $key
+                $artVer++
+                $artPath = ""
+                if ($props -and $null -ne $props.Thumbnail) {
+                    $strm = Await ($props.Thumbnail.OpenReadAsync()) $strmType
+                    if ($null -ne $strm -and $strm.Size -gt 0 -and $strm.Size -lt 5242880) {
+                        $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($strm)
+                        $ms = New-Object System.IO.MemoryStream
+                        $netStream.CopyTo($ms)
+                        $bytes = $ms.ToArray()
+                        $ms.Dispose()
+                        $netStream.Dispose()
+                        $strm.Dispose()
+                        if ($bytes.Length -gt 64) {
+                            $outFile = Join-Path $ArtDir ("art_" + ($artVer % 2) + ".img")
+                            [System.IO.File]::WriteAllBytes($outFile, $bytes)
+                            $artPath = $outFile
+                        }
+                    }
+                }
+            }
+
+            $obj = [ordered]@{
+                has     = ($valid -and $title -ne "")
+                playing = $playing
+                app     = $appRaw
+                title   = $title
+                artist  = $artist
+                pos     = [Math]::Round($pos, 2)
+                dur     = [Math]::Round($dur, 2)
+                art_ver = $artVer
+                art     = $artPath
+            }
+            [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
+            [Console]::Out.Flush()
+        } else {
+            [Console]::Out.WriteLine('{"has":false,"playing":false}')
+            [Console]::Out.Flush()
+        }
+    } catch {
+        [Console]::Out.WriteLine('{"has":false,"playing":false}')
+        [Console]::Out.Flush()
+    }
+    Start-Sleep -Milliseconds 850
+}

@@ -1,9 +1,11 @@
 from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
+import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -218,19 +220,23 @@ class MediaState:
     artist: str = ""
     app_name: str = ""
     audio_peak: float = 0.0
+    position_sec: float = 0.0
+    duration_sec: float = 0.0
+    art_path: str = ""
+    art_ver: int = 0
     lyrics: LyricsState = field(default_factory=LyricsState)
 
 
 def format_speed(bps: float) -> str:
-    kbps = max(0.0, bps) / 1024.0
-    if kbps < 100.0:
-        return f"{kbps:.1f} KB/s"
-    if kbps < 1024.0:
-        return f"{kbps:.0f} KB/s"
-    mbps = kbps / 1024.0
-    if mbps < 1024.0:
-        return f"{mbps:.2f} MB/s"
-    return f"{mbps / 1024.0:.2f} GB/s"
+    kbps = max(0.0, bps) / 1000.0
+    if kbps < 1000.0:
+        return f"{int(round(kbps))} KB/s"
+    mbps = kbps / 1000.0
+    if mbps < 1000.0:
+        if mbps >= 10.0 or abs(mbps - round(mbps)) < 0.05:
+            return f"{mbps:.0f} MB/s"
+        return f"{mbps:.1f} MB/s"
+    return f"{mbps / 1000.0:.1f} GB/s"
 
 
 def format_bytes(b: int) -> str:
@@ -324,14 +330,25 @@ class TelemetryManager:
         self._ping_running = True
         threading.Thread(target=self._ping_worker, daemon=True).start()
 
-        # Media & Synced Lyrics Plugin (LRCLIB)
+        # Media & Synced Lyrics Plugin (Windows SMTC + LRCLIB)
         self._media = MediaState()
+        self._smtc_lock = threading.Lock()
+        self._smtc_data: Optional[dict] = None
+        self._smtc_updated_at = 0.0
+        self._smtc_proc: Optional[subprocess.Popen] = None
+        self._start_smtc_worker()
+
         self._lyrics_lock = threading.Lock()
         self._lyrics_cache: dict = {}  # key -> (synced_bool, List[(sec, line)])
         self._lyrics_fetching: set = set()
         self._lyrics_track_key = ""
         self._lyrics_elapsed = 0.0
         self._lyrics_last_t = time.monotonic()
+
+        self._art_lock = threading.Lock()
+        self._art_cache: dict = {}     # key -> local file path
+        self._art_fetching: set = set()
+        self._art_ver_counter = 100
 
     def _init_audio(self) -> None:
         p_enum = ctypes.c_void_p()
@@ -363,6 +380,12 @@ class TelemetryManager:
 
     def shutdown(self) -> None:
         self._ping_running = False
+        if self._smtc_proc is not None:
+            try:
+                self._smtc_proc.terminate()
+            except Exception:
+                pass
+            self._smtc_proc = None
         _com_release(self._p_vol)
         _com_release(self._p_meter)
         self._p_vol = None
@@ -427,75 +450,100 @@ class TelemetryManager:
         user32.keybd_event(0xB1, 0, 0, 0)
         user32.keybd_event(0xB1, 0, 2, 0)
 
+    @staticmethod
+    def _friendly_smtc_app(aumid: str) -> str:
+        lo = (aumid or "").lower()
+        if "spotify" in lo:
+            return "Spotify"
+        if "brave" in lo:
+            return "Brave"
+        if "chrome" in lo:
+            return "Chrome"
+        if "msedge" in lo or "edge" in lo:
+            return "Edge"
+        if "firefox" in lo:
+            return "Firefox"
+        if "vlc" in lo:
+            return "VLC"
+        if "applemusic" in lo:
+            return "Apple Music"
+        if "zunemusic" in lo or "mediaplayer" in lo:
+            return "Media Player"
+        s = aumid.split("!", 1)[0].rsplit(".", 1)[-1].strip()
+        return s[:16] if s else "Media"
+
+    def _start_smtc_worker(self) -> None:
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smtc_worker.ps1")
+        if not os.path.exists(script):
+            return
+        art_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland")
+
+        def reader():
+            try:
+                flags = 0x08000000  # CREATE_NO_WINDOW
+                proc = subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-ArtDir", art_dir],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=flags,
+                )
+                self._smtc_proc = proc
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line or not line.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        with self._smtc_lock:
+                            self._smtc_data = obj
+                            self._smtc_updated_at = time.monotonic()
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+        threading.Thread(target=reader, daemon=True).start()
+
     def poll_media(self) -> MediaState:
         peak = self.get_audio_peak()
-        found: List[Tuple[int, str, str, str]] = []  # (priority, app, title, artist)
-
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-
-        def enum_cb(hwnd, _lp):
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            ln = user32.GetWindowTextLengthW(hwnd)
-            if ln <= 0 or ln > 260:
-                return True
-            buf = ctypes.create_unicode_buffer(ln + 1)
-            user32.GetWindowTextW(hwnd, buf, ln + 1)
-            t = buf.value.strip()
-            if not t:
-                return True
-            lo = t.lower()
-
-            # YouTube / YouTube Music in browsers
-            if " - youtube music" in lo:
-                raw = t[:lo.rfind(" - youtube music")].strip()
-                if raw:
-                    found.append((1, "YouTube Music", raw, "YouTube Music"))
-            elif " - youtube" in lo:
-                raw = t[:lo.rfind(" - youtube")].strip()
-                # Strip notification count like "(2) "
-                if raw.startswith("(") and ")" in raw[:6]:
-                    raw = raw[raw.find(")") + 1:].strip()
-                if raw and raw.lower() != "youtube":
-                    found.append((2, "YouTube", raw, "Browser"))
-            elif " - vlc media player" in lo:
-                raw = t[:lo.rfind(" - vlc media player")].strip()
-                if raw:
-                    found.append((1, "VLC", raw, "VLC Media Player"))
-            elif "spotify" not in lo and " - " in t:
-                # Check if window class belongs to Spotify (Chrome_WidgetWin_1 with Spotify exe)
-                cls = ctypes.create_unicode_buffer(64)
-                user32.GetClassNameW(hwnd, cls, 64)
-                if cls.value == "Chrome_WidgetWin_1":
-                    pid = ctypes.c_uint32(0)
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                    hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
-                    if hproc:
-                        pbuf = ctypes.create_unicode_buffer(260)
-                        psz = ctypes.c_uint32(260)
-                        if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psz)):
-                            exe = os.path.basename(pbuf.value).lower()
-                            if exe == "spotify.exe":
-                                parts = t.split(" - ", 1)
-                                found.append((0, "Spotify", parts[1].strip(), parts[0].strip()))
-                        kernel32.CloseHandle(hproc)
-            return True
-
-        try:
-            user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
-        except Exception:
-            pass
-
         ms = MediaState(audio_peak=peak)
-        if found:
-            found.sort(key=lambda x: x[0])
-            _, app, title, artist = found[0]
+
+        # 1. Prefer real Windows SMTC session (works for Spotify, Brave, Chrome, Edge, Apple Music, VLC, etc.)
+        smtc = None
+        smtc_t = 0.0
+        with self._smtc_lock:
+            if self._smtc_data and self._smtc_data.get("has"):
+                smtc = dict(self._smtc_data)
+                smtc_t = self._smtc_updated_at
+
+        if smtc and smtc.get("title"):
             ms.has_media = True
-            ms.app_name = app
-            ms.title = title
-            ms.artist = artist
-            ms.is_playing = peak > 0.0025
-        elif peak > 0.004:
+            ms.is_playing = bool(smtc.get("playing", False))
+            ms.app_name = self._friendly_smtc_app(str(smtc.get("app", "")))
+            ms.title = str(smtc.get("title", "")).strip()
+            ms.artist = str(smtc.get("artist", "")).strip()
+            dur = float(smtc.get("dur", 0.0) or 0.0)
+            pos = float(smtc.get("pos", 0.0) or 0.0)
+            if ms.is_playing and smtc_t > 0:
+                pos = min(dur if dur > 0 else pos + 5.0, pos + max(0.0, time.monotonic() - smtc_t))
+            ms.position_sec = max(0.0, pos)
+            ms.duration_sec = max(0.0, dur)
+            ms.art_ver = int(smtc.get("art_ver", 0) or 0)
+            ap = str(smtc.get("art", "") or "")
+            if ap and os.path.exists(ap):
+                ms.art_path = ap
+            else:
+                self._ensure_artwork_for_media(ms)
+            self._update_lyrics_for_media(ms)
+            self._media = ms
+            return ms
+
+        # 2. Fallback: active system audio meter
+        if peak > 0.004:
             ms.has_media = True
             ms.is_playing = True
             ms.app_name = "Audio"
@@ -581,6 +629,58 @@ class TelemetryManager:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _ensure_artwork_for_media(self, ms: MediaState) -> None:
+        if not ms.has_media or not ms.title or ms.app_name == "Audio":
+            return
+        key = f"{ms.artist}|{ms.title}".lower()
+        with self._art_lock:
+            cached = self._art_cache.get(key)
+            if cached is not None:
+                path, ver = cached
+                if path and os.path.exists(path):
+                    ms.art_path = path
+                    ms.art_ver = ver
+                return
+            if key in self._art_fetching:
+                return
+            self._art_fetching.add(key)
+
+        clean_a = self._clean_track_text(ms.artist)
+        clean_t = self._clean_track_text(ms.title)
+
+        def worker():
+            saved_path = ""
+            try:
+                q = f"{clean_a} {clean_t}".strip() or ms.title
+                url = f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}&entity=song&limit=1"
+                req = urllib.request.Request(url, headers={"User-Agent": "ShefoIsland/1.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                results = data.get("results") or []
+                if results:
+                    art_url = str(results[0].get("artworkUrl100") or "").replace("100x100", "300x300")
+                    if art_url:
+                        req2 = urllib.request.Request(art_url, headers={"User-Agent": "ShefoIsland/1.0"})
+                        with urllib.request.urlopen(req2, timeout=5) as r2:
+                            img_bytes = r2.read()
+                        if len(img_bytes) > 512:
+                            art_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland", "art_cache")
+                            os.makedirs(art_dir, exist_ok=True)
+                            h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                            out_p = os.path.join(art_dir, f"{h}.jpg")
+                            with open(out_p, "wb") as f:
+                                f.write(img_bytes)
+                            saved_path = out_p
+            except Exception:
+                pass
+            finally:
+                with self._art_lock:
+                    self._art_fetching.discard(key)
+                    self._art_ver_counter += 1
+                    self._art_cache[key] = (saved_path, self._art_ver_counter)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _update_lyrics_for_media(self, ms: MediaState) -> None:
         now = time.monotonic()
         dt = max(0.0, min(2.0, now - self._lyrics_last_t))
@@ -593,7 +693,10 @@ class TelemetryManager:
         key = f"{ms.artist}|{ms.title}".lower()
         if key != self._lyrics_track_key:
             self._lyrics_track_key = key
-            self._lyrics_elapsed = 0.0
+            self._lyrics_elapsed = ms.position_sec if ms.position_sec > 0.1 else 0.0
+        elif ms.position_sec > 0.1:
+            # Lock onto exact SMTC playback timeline (handles seeking & mid-song join!)
+            self._lyrics_elapsed = ms.position_sec
         elif ms.is_playing:
             self._lyrics_elapsed += dt
 

@@ -19,6 +19,7 @@ New-Item -ItemType Directory -Force -Path "$installDir\shefo_island" | Out-Null
 New-Item -ItemType Directory -Force -Path "$installDir\assets" | Out-Null
 Copy-Item "$projRoot\main.pyw" "$installDir\main.pyw" -Force
 Copy-Item "$projRoot\shefo_island\*.py" "$installDir\shefo_island\" -Force
+Copy-Item "$projRoot\shefo_island\*.ps1" "$installDir\shefo_island\" -Force
 Copy-Item "$projRoot\assets\shefo_island.ico" "$installDir\assets\shefo_island.ico" -Force
 
 $mainScript = Join-Path $installDir "main.pyw"

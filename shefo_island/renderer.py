@@ -113,9 +113,12 @@ gdiplus.GdipSetStringFormatTrimming.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetStringFormatFlags.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipDrawString.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(RectF), ctypes.c_void_p, ctypes.c_void_p]
 gdiplus.GdipCreateBitmapFromHICON.argtypes = [wt.HICON, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipLoadImageFromFile.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
 gdiplus.GdipDrawImageRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
 gdiplus.GdipSetInterpolationMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+gdiplus.GdipSaveGraphics.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+gdiplus.GdipRestoreGraphics.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
 
 shell32.SHGetFileInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(SHFILEINFOW), wt.UINT, wt.UINT]
 shell32.SHGetFileInfoW.restype = ctypes.c_size_t
@@ -152,11 +155,15 @@ class SpringVal:
         self.cur = self.target = v
         self.vel = 0.0
 
-    def step(self, dt: float, stiffness: float = 310.0, damping: float = 25.0) -> bool:
-        force = (self.target - self.cur) * stiffness - self.vel * damping
-        self.vel += force * dt
-        self.cur += self.vel * dt
-        if abs(self.target - self.cur) < 0.14 and abs(self.vel) < 0.30:
+    def step(self, dt: float, stiffness: float = 220.0, damping: float = 28.0) -> bool:
+        # Sub-step integration for silky-smooth, unconditionally stable frame-rate independent motion
+        sub = 2
+        sdt = dt / sub
+        for _ in range(sub):
+            force = (self.target - self.cur) * stiffness - self.vel * damping
+            self.vel += force * sdt
+            self.cur += self.vel * sdt
+        if abs(self.target - self.cur) < 0.08 and abs(self.vel) < 0.18:
             self.cur = self.target
             self.vel = 0.0
             return False
@@ -251,6 +258,8 @@ class UiRenderer:
         self._hits: List[HitRegion] = []
         self._last_pill = (0.0, 0.0, 0.0, 0.0)
         self._icon_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
+        self._art_img = ctypes.c_void_p()
+        self._art_ver = -1
 
     def init(self, dpi_scale: float) -> bool:
         self._dpi_scale = max(1.0, dpi_scale)
@@ -297,6 +306,10 @@ class UiRenderer:
             if bmp and bmp.value:
                 gdiplus.GdipDisposeImage(bmp)
         self._icon_cache.clear()
+        if self._art_img.value:
+            gdiplus.GdipDisposeImage(self._art_img)
+            self._art_img = ctypes.c_void_p()
+            self._art_ver = -1
         if self._solid_brush.value:
             gdiplus.GdipDeleteBrush(self._solid_brush)
             self._solid_brush = ctypes.c_void_p()
@@ -674,19 +687,67 @@ class UiRenderer:
             conn = st.sys.net.link_type != "none"
             self._draw_wifi_icon(g, x + w - pad - 8.0, cy, 13.0, st.sys.net.signal_quality, conn, th.accent if conn else 0xFFFF453A)
 
+    def _ensure_art_image(self, media: Optional[MediaState]) -> Optional[ctypes.c_void_p]:
+        if not media or not media.art_path or not os.path.exists(media.art_path):
+            if self._art_img.value:
+                gdiplus.GdipDisposeImage(self._art_img)
+                self._art_img = ctypes.c_void_p()
+                self._art_ver = -1
+            return None
+        if media.art_ver == self._art_ver and self._art_img.value:
+            return self._art_img
+        if self._art_img.value:
+            gdiplus.GdipDisposeImage(self._art_img)
+            self._art_img = ctypes.c_void_p()
+        img = ctypes.c_void_p()
+        if gdiplus.GdipLoadImageFromFile(media.art_path, ctypes.byref(img)) == 0 and img.value:
+            self._art_img = img
+            self._art_ver = media.art_ver
+            return self._art_img
+        self._art_ver = media.art_ver
+        return None
+
+    def _draw_rounded_art(self, g, media: Optional[MediaState], x: float, y: float, sz: float, rad: float, accent: int) -> bool:
+        img = self._ensure_art_image(media)
+        if not img or not img.value:
+            return False
+        state = ctypes.c_uint32(0)
+        gdiplus.GdipSaveGraphics(g, ctypes.byref(state))
+        cp = self._make_rrect_path(x, y, sz, sz, rad)
+        gdiplus.GdipSetClipPath(g, cp, 1)  # CombineModeIntersect (preserves outer pill clip!)
+        gdiplus.GdipSetInterpolationMode(g, 7)  # HighQualityBicubic
+        gdiplus.GdipDrawImageRect(g, img, x, y, sz, sz)
+        gdiplus.GdipDeletePath(cp)
+        gdiplus.GdipRestoreGraphics(g, state)
+        self._stroke_rrect(g, x, y, sz, sz, rad, _with_alpha(accent, 0.35), 1.0)
+        return True
+
     def _draw_compact(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
         th = get_theme(st.cfg.theme_index if st.cfg else 0)
         cy = y + h * 0.5
-        pad = 12.0
+        pad = 10.0
 
         if st.media and st.media.has_media and st.media.is_playing:
-            self._fill_rrect(g, x + pad, cy - 10.0, 20.0, 20.0, 6.0, th.accent_soft)
-            self._draw_music_icon(g, x + pad + 10.0, cy, 5.5, th.accent)
             show_lyr = bool(st.cfg and st.cfg.show_lyrics and st.media.lyrics.found and st.media.lyrics.current_line)
-            disp_txt = f"\u266b {st.media.lyrics.current_line}" if show_lyr else st.media.title
-            self._text(g, disp_txt, x + pad + 26.0, y, w - pad * 2 - 64.0, h, "bold",
-                       th.accent if show_lyr else 0xFFFFFFFF, "left")
-            self._draw_equalizer(g, x + w - 34.0, cy, 14.0, 4, True, st.media.audio_peak, st.anim_time, th.accent)
+            art_sz = 28.0 if h >= 40.0 else 22.0
+            ax = x + pad
+            ay = cy - art_sz * 0.5
+            if not self._draw_rounded_art(g, st.media, ax, ay, art_sz, 7.0, th.accent):
+                self._fill_rrect(g, ax, ay, art_sz, art_sz, 7.0, th.accent_soft)
+                self._draw_music_icon(g, ax + art_sz * 0.5, cy, art_sz * 0.27, th.accent)
+
+            tx = ax + art_sz + 9.0
+            tw = (x + w - 38.0) - tx
+            if h >= 40.0 and show_lyr:
+                # Two-line compact notch/pill: Song Name on top, live synced lyric line right underneath!
+                self._text(g, st.media.title, tx, y + 4.0, tw, 17.0, "bold", 0xFFFFFFFF, "left")
+                self._text(g, f"\u266b {st.media.lyrics.current_line}", tx, y + 21.0, tw, 16.0, "small", th.accent, "left")
+            elif show_lyr:
+                self._text(g, f"{st.media.title} \u00b7 \u266b {st.media.lyrics.current_line}", tx, y, tw, h, "bold", 0xFFFFFFFF, "left")
+            else:
+                sub_title = f"{st.media.title} \u00b7 {st.media.artist}" if st.media.artist else st.media.title
+                self._text(g, sub_title, tx, y, tw, h, "bold", 0xFFFFFFFF, "left")
+            self._draw_equalizer(g, x + w - 32.0, cy, 15.0, 4, True, st.media.audio_peak, st.anim_time, th.accent)
         elif st.timer and st.timer.running:
             self._draw_clock_icon(g, x + pad + 8.0, cy, 6.8, 0xFFFF9F0A)
             lbl = ("Break" if st.timer.on_break else "Focus") if st.timer.focus_mode else "Timer"
@@ -699,10 +760,11 @@ class UiRenderer:
         cx = x + w * 0.5
 
         if st.mode == "compact" and st.media and st.media.has_media and st.media.is_playing:
-            self._fill_rrect(g, cx - 14.0, y + 14.0, 28.0, 28.0, 9.0, th.accent_soft)
-            self._draw_music_icon(g, cx, y + 28.0, 7.5, th.accent)
+            if not self._draw_rounded_art(g, st.media, cx - 15.0, y + 12.0, 30.0, 9.0, th.accent):
+                self._fill_rrect(g, cx - 15.0, y + 12.0, 30.0, 30.0, 9.0, th.accent_soft)
+                self._draw_music_icon(g, cx, y + 27.0, 7.5, th.accent)
             self._draw_equalizer(g, cx - 10.0, y + 72.0, 22.0, 4, True, st.media.audio_peak, st.anim_time, th.accent)
-            self._text(g, st.media.app_name[:6], x + 2.0, y + h - 30.0, w - 4.0, 18.0, "tiny", 0xB8FFFFFF, "center")
+            self._text(g, st.media.title[:6], x + 2.0, y + h - 30.0, w - 4.0, 18.0, "tiny", 0xB8FFFFFF, "center")
             return
 
         if st.mode == "compact" and st.timer and st.timer.running:
@@ -784,9 +846,10 @@ class UiRenderer:
         th = get_theme(st.cfg.theme_index if st.cfg else 0)
         pad = 14.0
         cy = y + h * 0.5
-        self._fill_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, th.accent_soft)
-        self._stroke_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, _with_alpha(th.accent, 0.55), 1.0)
-        self._draw_music_icon(g, x + pad + 26.0, cy, 13.0, th.accent)
+        if not self._draw_rounded_art(g, st.media, x + pad, cy - 26.0, 52.0, 14.0, th.accent):
+            self._fill_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, th.accent_soft)
+            self._stroke_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, _with_alpha(th.accent, 0.55), 1.0)
+            self._draw_music_icon(g, x + pad + 26.0, cy, 13.0, th.accent)
 
         tx = x + pad + 64.0
         tw = w - (pad + 64.0) - 48.0
@@ -874,16 +937,17 @@ class UiRenderer:
         has = bool(st.media and st.media.has_media)
         cy = y + h * 0.5
 
-        # Left artwork / visualizer tile
+        # Left artwork / visualizer tile (real rounded song cover image when available!)
         art_sz = 104.0
         ax, ay = x + 4.0, cy - art_sz * 0.5 - 4.0
-        self._fill_rrect(g, ax - 4.0, ay - 4.0, art_sz + 8.0, art_sz + 8.0, 20.0, _with_alpha(th.accent, 0.20 if has else 0.08))
-        self._fill_rrect(g, ax, ay, art_sz, art_sz, 16.0, th.card_bg)
-        self._stroke_rrect(g, ax, ay, art_sz, art_sz, 16.0, _with_alpha(th.accent, 0.45 if has else 0.14), 1.0)
-        if has and st.media and st.media.is_playing:
-            self._draw_equalizer(g, ax + 26.0, ay + art_sz * 0.5, 44.0, 6, True, st.media.audio_peak, st.anim_time, th.accent)
-        else:
-            self._draw_music_icon(g, ax + art_sz * 0.5, ay + art_sz * 0.5, 20.0, th.accent if has else 0x80FFFFFF)
+        self._fill_rrect(g, ax - 4.0, ay - 4.0, art_sz + 8.0, art_sz + 8.0, 20.0, _with_alpha(th.accent, 0.16 if has else 0.08))
+        if not (has and self._draw_rounded_art(g, st.media, ax, ay, art_sz, 16.0, th.accent)):
+            self._fill_rrect(g, ax, ay, art_sz, art_sz, 16.0, th.card_bg)
+            self._stroke_rrect(g, ax, ay, art_sz, art_sz, 16.0, _with_alpha(th.accent, 0.45 if has else 0.14), 1.0)
+            if has and st.media and st.media.is_playing:
+                self._draw_equalizer(g, ax + 26.0, ay + art_sz * 0.5, 44.0, 6, True, st.media.audio_peak, st.anim_time, th.accent)
+            else:
+                self._draw_music_icon(g, ax + art_sz * 0.5, ay + art_sz * 0.5, 20.0, th.accent if has else 0x80FFFFFF)
 
         rx = ax + art_sz + 18.0
         rw = (x + w) - rx
