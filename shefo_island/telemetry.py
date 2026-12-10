@@ -651,26 +651,47 @@ class TelemetryManager:
         def worker():
             saved_path = ""
             try:
-                q = f"{clean_a} {clean_t}".strip() or ms.title
-                url = f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}&entity=song&limit=1"
-                req = urllib.request.Request(url, headers={"User-Agent": "ShefoIsland/1.0"})
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                results = data.get("results") or []
-                if results:
-                    art_url = str(results[0].get("artworkUrl100") or "").replace("100x100", "300x300")
-                    if art_url:
-                        req2 = urllib.request.Request(art_url, headers={"User-Agent": "ShefoIsland/1.0"})
-                        with urllib.request.urlopen(req2, timeout=5) as r2:
-                            img_bytes = r2.read()
-                        if len(img_bytes) > 512:
-                            art_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland", "art_cache")
-                            os.makedirs(art_dir, exist_ok=True)
-                            h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
-                            out_p = os.path.join(art_dir, f"{h}.jpg")
-                            with open(out_p, "wb") as f:
-                                f.write(img_bytes)
-                            saved_path = out_p
+                q_raw = re.sub(r"[^\w\s]", " ", f"{clean_a} {clean_t}").strip() or ms.title
+                q = " ".join(q_raw.split())
+                art_url = ""
+
+                # 1. Deezer public search (great coverage for indie/Spotify tracks like "brb.")
+                try:
+                    durl = f"https://api.deezer.com/search?q={urllib.parse.quote(q)}&limit=1"
+                    req = urllib.request.Request(durl, headers={"User-Agent": "ShefoIsland/1.0"})
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        ddata = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    items = ddata.get("data") or []
+                    if items and items[0].get("album"):
+                        art_url = str(items[0]["album"].get("cover_medium") or items[0]["album"].get("cover") or "")
+                except Exception:
+                    pass
+
+                # 2. iTunes Search fallback
+                if not art_url:
+                    try:
+                        iurl = f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}&entity=song&limit=1"
+                        req = urllib.request.Request(iurl, headers={"User-Agent": "ShefoIsland/1.0"})
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            idata = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                        results = idata.get("results") or []
+                        if results:
+                            art_url = str(results[0].get("artworkUrl100") or "").replace("100x100", "300x300")
+                    except Exception:
+                        pass
+
+                if art_url:
+                    req2 = urllib.request.Request(art_url, headers={"User-Agent": "ShefoIsland/1.0"})
+                    with urllib.request.urlopen(req2, timeout=5) as r2:
+                        img_bytes = r2.read()
+                    if len(img_bytes) > 512:
+                        art_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland", "art_cache")
+                        os.makedirs(art_dir, exist_ok=True)
+                        h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                        out_p = os.path.join(art_dir, f"{h}.jpg")
+                        with open(out_p, "wb") as f:
+                            f.write(img_bytes)
+                        saved_path = out_p
             except Exception:
                 pass
             finally:

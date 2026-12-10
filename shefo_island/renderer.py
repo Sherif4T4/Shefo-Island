@@ -603,8 +603,8 @@ class UiRenderer:
         gdiplus.GdipFillRectangle(g, lb, x, y, w, h)
         gdiplus.GdipDeleteBrush(lb)
 
-        # Smooth diagonal ambient accent glow spanning full capsule (suppressed for Hard Dark OLED)
-        is_hard_dark = (th.name == "Hard Dark")
+        # Smooth diagonal ambient accent glow spanning full capsule (suppressed for Dark OLED)
+        is_hard_dark = (th.name == "Dark")
         glow_a = 0.02 if is_hard_dark else (0.16 if st.mode in ("expanded", "peek") else 0.12)
         gl = ctypes.c_void_p()
         gp1, gp2 = PointF(x, y + h), PointF(x + w, y)
@@ -1469,9 +1469,15 @@ class UiRenderer:
             self._text(g, lbl, rx + 10.0, ry, col_w - 46.0, 24.0, "small", 0xEAFFFFFF, "left")
 
             sw_x, sw_cy = rx + col_w - 36.0, ry + 12.0
-            self._fill_rrect(g, sw_x, sw_cy - 7.0, 28.0, 14.0, 7.0, th.accent if val else 0x2EFFFFFF)
-            kx = (sw_x + 20.0) if val else (sw_x + 8.0)
-            self._fill_circle(g, kx, sw_cy, 5.2, 0xFFFFFFFF)
+            is_mono_accent = th.name in ("Dark", "Carbon")
+            track_on = 0xFF30D158 if th.name == "Dark" else th.accent
+            track_off = 0x24FFFFFF if is_mono_accent else 0x2EFFFFFF
+            self._fill_rrect(g, sw_x, sw_cy - 7.5, 30.0, 15.0, 7.5, track_on if val else track_off)
+            if not val:
+                self._stroke_rrect(g, sw_x, sw_cy - 7.5, 30.0, 15.0, 7.5, 0x34FFFFFF, 1.0)
+            kx = (sw_x + 22.0) if val else (sw_x + 8.0)
+            knob_col = 0xFF09090B if (val and th.name == "Carbon") else 0xFFFFFFFF
+            self._fill_circle(g, kx, sw_cy, 5.5, knob_col)
 
     # ---------- Master Render & Present ----------
     def render_and_present(self, hwnd: int, win_x: int, win_y: int, st: RenderState) -> bool:
