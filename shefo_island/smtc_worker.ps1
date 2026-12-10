@@ -47,6 +47,7 @@ while ($true) {
             $posS   = if ($tl) { [double]$tl.Position.TotalSeconds } else { 0.0 }
             $dur    = [Math]::Max(0.0, $endS - $startS)
             $pos    = [Math]::Max(0.0, [Math]::Min($dur, $posS - $startS))
+            $tlUpd  = if ($tl -and $tl.LastUpdatedTime.Year -gt 2000) { [Math]::Round($tl.LastUpdatedTime.ToUnixTimeMilliseconds() / 1000.0, 2) } else { 0.0 }
 
             $key = "$appRaw|$artist|$title"
             if ($valid -and $title -ne "" -and $key -ne $lastArtKey) {
@@ -80,6 +81,7 @@ while ($true) {
                 artist  = $artist
                 pos     = [Math]::Round($pos, 2)
                 dur     = [Math]::Round($dur, 2)
+                tl_upd  = $tlUpd
                 art_ver = $artVer
                 art     = $artPath
             }
