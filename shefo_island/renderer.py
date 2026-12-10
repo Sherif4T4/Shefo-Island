@@ -205,6 +205,7 @@ class RenderState:
     tab: int = 0            # 0=Media 1=Apps 2=Shelf 3=Timer 4=System 5=Settings
     pinned: bool = False
     lyrics_pinned: bool = False
+    media_liked: bool = False
     apps_edit: bool = False
     idle_slide: int = 0     # 0=clock/wx, 1=wifi activity, 2=cpu/ram
     anim_time: float = 0.0
@@ -562,6 +563,36 @@ class UiRenderer:
         else:
             self._stroke_circle(g, cx, cy - r * 0.15, r * 0.50, color, 1.6)
         self._line(g, cx, cy + r * 0.35, cx, cy + r * 1.05, color, 1.7)
+
+    def _draw_heart_icon(self, g, cx: float, cy: float, size: float, filled: bool, color: int) -> None:
+        s = size * 0.5
+        p = ctypes.c_void_p()
+        gdiplus.GdipCreatePath(0, ctypes.byref(p))
+        # Crisp symmetrical vector heart
+        pts = [
+            (cx, cy + s * 0.88),
+            (cx - s * 0.92, cy + s * 0.08),
+            (cx - s * 0.95, cy - s * 0.45),
+            (cx - s * 0.48, cy - s * 0.85),
+            (cx, cy - s * 0.38),
+            (cx + s * 0.48, cy - s * 0.85),
+            (cx + s * 0.95, cy - s * 0.45),
+            (cx + s * 0.92, cy + s * 0.08),
+        ]
+        for i in range(len(pts)):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
+            gdiplus.GdipAddPathLine(p, x1, y1, x2, y2)
+        gdiplus.GdipClosePathFigure(p)
+        if filled:
+            gdiplus.GdipFillPath(g, self._brush(color), p)
+        else:
+            pen = ctypes.c_void_p()
+            gdiplus.GdipCreatePen1(color, ctypes.c_float(1.6), 2, ctypes.byref(pen))
+            gdiplus.GdipSetPenLineJoin(pen, 2)
+            gdiplus.GdipDrawPath(g, pen, p)
+            gdiplus.GdipDeletePen(pen)
+        gdiplus.GdipDeletePath(p)
 
     def _draw_clock_icon(self, g, cx: float, cy: float, r: float, color: int) -> None:
         self._stroke_circle(g, cx, cy, r, color, 1.6)
@@ -967,10 +998,30 @@ class UiRenderer:
         rw = (x + w) - rx
 
         if has and st.media:
-            self._text(g, st.media.app_name.upper(), rx, y + 4.0, rw - 46.0, 14.0, "tiny", th.accent, "left")
-            self._text(g, st.media.title, rx, y + 18.0, rw - 46.0, 22.0, "title", 0xFFFFFFFF, "left")
-            self._text(g, st.media.artist or "Playing", rx, y + 40.0, rw - 46.0, 16.0, "sub", 0xB0EBEBF5, "left")
-            self._draw_equalizer(g, x + w - 34.0, y + 28.0, 20.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, th.accent)
+            self._text(g, st.media.app_name.upper(), rx, y + 4.0, rw - 108.0, 14.0, "tiny", th.accent, "left")
+            self._text(g, st.media.title, rx, y + 18.0, rw - 108.0, 22.0, "title", 0xFFFFFFFF, "left")
+            self._text(g, st.media.artist or "Playing", rx, y + 40.0, rw - 108.0, 16.0, "sub", 0xB0EBEBF5, "left")
+
+            # Media Tab Quick Actions: Like (Spotify Liked Songs) + Notch Pin (sticks media notch!) + Equalizer
+            like_x, act_y = x + w - 98.0, y + 14.0
+            self._add_hit(like_x, act_y, 26.0, 26.0, "media_like")
+            hov_lk = (st.hover_id == "media_like")
+            lk_col = 0xFF1DB954 if st.media_liked else (0xFFFFFFFF if hov_lk else 0xA8FFFFFF)
+            if st.media_liked or hov_lk:
+                self._fill_rrect(g, like_x, act_y, 26.0, 26.0, 9.0,
+                                 0x281DB954 if st.media_liked else 0x1AFFFFFF)
+            self._draw_heart_icon(g, like_x + 13.0, act_y + 13.0, 12.5, st.media_liked, lk_col)
+
+            mpin_x = x + w - 68.0
+            self._add_hit(mpin_x, act_y, 26.0, 26.0, "lyrics_pin")
+            hov_mp = (st.hover_id == "lyrics_pin")
+            mp_col = (0xFF30D158 if th.name == "Dark" else th.accent) if st.lyrics_pinned else (0xFFFFFFFF if hov_mp else 0xA8FFFFFF)
+            if st.lyrics_pinned or hov_mp:
+                self._fill_rrect(g, mpin_x, act_y, 26.0, 26.0, 9.0,
+                                 _with_alpha(mp_col, 0.24) if st.lyrics_pinned else 0x1AFFFFFF)
+            self._draw_pin_icon(g, mpin_x + 13.0, act_y + 13.0, 5.2, st.lyrics_pinned, mp_col)
+
+            self._draw_equalizer(g, x + w - 34.0, act_y + 13.0, 20.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, th.accent)
 
             # Apple Music / Karaoke-style Bold Synced Lyrics Spotlight
             if st.cfg and st.cfg.show_lyrics:
