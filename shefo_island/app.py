@@ -20,6 +20,9 @@ shell32 = ctypes.WinDLL("shell32")
 kernel32 = ctypes.WinDLL("kernel32")
 comdlg32 = ctypes.WinDLL("comdlg32")
 ole32 = ctypes.WinDLL("ole32")
+winmm = ctypes.WinDLL("winmm")
+winmm.timeBeginPeriod.argtypes = [wt.UINT]
+winmm.timeEndPeriod.argtypes = [wt.UINT]
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -333,6 +336,7 @@ class IslandApp:
         return int(msg.wParam)
 
     def shutdown(self) -> None:
+        self._stop_anim()
         if self.hwnd:
             user32.KillTimer(self.hwnd, TIMER_POLL_1S)
             user32.KillTimer(self.hwnd, TIMER_FAST_250)
@@ -447,8 +451,10 @@ class IslandApp:
                 self.sp_w.target, self.sp_h.target, self.sp_r.target = 48.0, 128.0, 22.0
             else:
                 has_lyr = bool(self.cfg.show_lyrics and self.media.has_media and self.media.lyrics.found and self.media.lyrics.current_line)
-                self.sp_w.target = 376.0 if has_lyr else 326.0
-                self.sp_h.target, self.sp_r.target = 34.0, 17.0
+                if has_lyr:
+                    self.sp_w.target, self.sp_h.target, self.sp_r.target = 392.0, 44.0, 22.0
+                else:
+                    self.sp_w.target, self.sp_h.target, self.sp_r.target = 336.0, 36.0, 18.0
             self.sp_morph.target = 0.0
         else:
             self.mode = "idle"
@@ -464,12 +470,14 @@ class IslandApp:
         if not self.anim_running and self.hwnd:
             self.anim_running = True
             self.last_anim_t = time.monotonic()
-            user32.SetTimer(self.hwnd, TIMER_ANIM, 12, None)
+            winmm.timeBeginPeriod(1)
+            user32.SetTimer(self.hwnd, TIMER_ANIM, 8, None)
 
     def _stop_anim(self) -> None:
         if self.anim_running and self.hwnd:
             self.anim_running = False
             user32.KillTimer(self.hwnd, TIMER_ANIM)
+            winmm.timeEndPeriod(1)
 
     def _show_toast(self, kind: str, title: str, val: str, progress: float, accent: int, dur_sec: float) -> None:
         self.toast = ToastState(kind, title, val, progress, accent)
@@ -542,15 +550,15 @@ class IslandApp:
             self.media.audio_peak = self.tel.get_audio_peak()
 
         self._compute_targets()
-        # Silky critically-damped springs (slightly gentler on close for butter-smooth morph)
+        # Critically-damped smooth Apple-style spring curves (1ms timer precision, sub-stepped)
         opening = (self.sp_morph.target > 0.5)
-        stiff = 215.0 if opening else 245.0
-        damp = 24.5 if opening else 28.5
+        stiff = 185.0 if opening else 210.0
+        damp = 26.5 if opening else 29.0
         mw = self.sp_w.step(dt, stiff, damp)
         mh = self.sp_h.step(dt, stiff, damp)
         mr = self.sp_r.step(dt, stiff, damp)
-        mm = self.sp_morph.step(dt, 230.0, 26.0)
-        my = self.sp_app_y.step(dt, 220.0, 26.0)
+        mm = self.sp_morph.step(dt, 200.0, 27.5)
+        my = self.sp_app_y.step(dt, 190.0, 27.0)
 
         pending = (self.hover_expand_at > 0 or self.hover_collapse_at > 0 or
                    bool(self.toast.kind) or now < self.peek_until)
