@@ -3,6 +3,8 @@ import ctypes
 import ctypes.wintypes as wt
 import datetime
 import math
+import os
+import shutil
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -14,6 +16,17 @@ from .telemetry import MediaState, SystemTelemetry, WeatherData, format_bytes, f
 gdiplus = ctypes.WinDLL("gdiplus")
 gdi32 = ctypes.WinDLL("gdi32")
 user32 = ctypes.WinDLL("user32")
+shell32 = ctypes.WinDLL("shell32")
+
+
+class SHFILEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("hIcon", wt.HICON),
+        ("iIcon", ctypes.c_int),
+        ("dwAttributes", wt.DWORD),
+        ("szDisplayName", ctypes.c_wchar * 260),
+        ("szTypeName", ctypes.c_wchar * 80),
+    ]
 
 
 class GdiplusStartupInput(ctypes.Structure):
@@ -99,6 +112,16 @@ gdiplus.GdipSetStringFormatLineAlign.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetStringFormatTrimming.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetStringFormatFlags.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipDrawString.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(RectF), ctypes.c_void_p, ctypes.c_void_p]
+gdiplus.GdipCreateBitmapFromHICON.argtypes = [wt.HICON, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+gdiplus.GdipDrawImageRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+gdiplus.GdipSetInterpolationMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+shell32.SHGetFileInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(SHFILEINFOW), wt.UINT, wt.UINT]
+shell32.SHGetFileInfoW.restype = ctypes.c_size_t
+shell32.ExtractIconExW.argtypes = [wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.HICON), ctypes.POINTER(wt.HICON), wt.UINT]
+shell32.ExtractIconExW.restype = wt.UINT
+user32.DestroyIcon.argtypes = [wt.HICON]
 
 gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
 gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
@@ -227,6 +250,7 @@ class UiRenderer:
 
         self._hits: List[HitRegion] = []
         self._last_pill = (0.0, 0.0, 0.0, 0.0)
+        self._icon_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
 
     def init(self, dpi_scale: float) -> bool:
         self._dpi_scale = max(1.0, dpi_scale)
@@ -269,6 +293,10 @@ class UiRenderer:
 
     def shutdown(self) -> None:
         self._release_surface()
+        for bmp in self._icon_cache.values():
+            if bmp and bmp.value:
+                gdiplus.GdipDisposeImage(bmp)
+        self._icon_cache.clear()
         if self._solid_brush.value:
             gdiplus.GdipDeleteBrush(self._solid_brush)
             self._solid_brush = ctypes.c_void_p()
@@ -947,6 +975,52 @@ class UiRenderer:
         self._fill_circle(g, bar_x + vw, ctl_y, 5.0, 0xFFFFFFFF)
         self._text(g, f"{round(pct)}%", x + w - 36.0, ctl_y - 10.0, 36.0, 20.0, "smallb", 0xC8FFFFFF, "right")
 
+    def _get_app_icon_bitmap(self, app_path: str) -> Optional[ctypes.c_void_p]:
+        if app_path in self._icon_cache:
+            return self._icon_cache[app_path]
+
+        hicon = wt.HICON(0)
+        try:
+            lo = app_path.lower()
+            if lo.startswith("ms-settings"):
+                # Official Windows Settings icon from SystemSettings.exe or shell32.dll
+                sys_set = os.path.expandvars(r"%SystemRoot%\ImmersiveControlPanel\SystemSettings.exe")
+                if os.path.exists(sys_set):
+                    shell32.ExtractIconExW(sys_set, 0, ctypes.byref(hicon), None, 1)
+                if not hicon.value:
+                    shell32.ExtractIconExW(r"C:\Windows\System32\shell32.dll", 316, ctypes.byref(hicon), None, 1)
+            else:
+                resolved = os.path.expandvars(app_path)
+                if not os.path.exists(resolved):
+                    found = shutil.which(resolved)
+                    if found:
+                        resolved = found
+                    elif os.path.exists(os.path.join(r"C:\Windows", resolved)):
+                        resolved = os.path.join(r"C:\Windows", resolved)
+                    elif os.path.exists(os.path.join(r"C:\Windows\System32", resolved)):
+                        resolved = os.path.join(r"C:\Windows\System32", resolved)
+                if os.path.exists(resolved):
+                    sfi = SHFILEINFOW()
+                    # SHGFI_ICON (0x100) | SHGFI_LARGEICON (0x0)
+                    if shell32.SHGetFileInfoW(resolved, 0, ctypes.byref(sfi), ctypes.sizeof(sfi), 0x100) and sfi.hIcon:
+                        hicon = wt.HICON(sfi.hIcon)
+                    if not hicon.value:
+                        shell32.ExtractIconExW(resolved, 0, ctypes.byref(hicon), None, 1)
+
+            if hicon.value:
+                bmp = ctypes.c_void_p()
+                if gdiplus.GdipCreateBitmapFromHICON(hicon, ctypes.byref(bmp)) == 0 and bmp.value:
+                    self._icon_cache[app_path] = bmp
+                    user32.DestroyIcon(hicon)
+                    return bmp
+                user32.DestroyIcon(hicon)
+        except Exception:
+            if hicon.value:
+                user32.DestroyIcon(hicon)
+
+        self._icon_cache[app_path] = None
+        return None
+
     def _draw_apps_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
         th = get_theme(st.cfg.theme_index if st.cfg else 0)
         self._text(g, "Click \u00d7 to remove an app" if st.apps_edit else "Click any app to launch",
@@ -978,10 +1052,16 @@ class UiRenderer:
 
             bc = badges[i % len(badges)]
             by = ty + th_h * 0.5 - 14.0
-            self._fill_rrect(g, tx + 10.0, by, 28.0, 28.0, 8.0, _with_alpha(bc, 0.24))
-            self._stroke_rrect(g, tx + 10.0, by, 28.0, 28.0, 8.0, _with_alpha(bc, 0.65), 1.0)
-            self._text(g, app.name[:1].upper(), tx + 10.0, by, 28.0, 28.0, "bold", bc, "center")
-            self._text(g, app.name, tx + 44.0, ty, tw - 52.0, th_h, "bold", 0xF2FFFFFF, "left")
+            icon_bmp = self._get_app_icon_bitmap(app.path)
+            if icon_bmp and icon_bmp.value:
+                self._fill_rrect(g, tx + 9.0, by - 1.0, 30.0, 30.0, 8.0, 0x10FFFFFF)
+                gdiplus.GdipSetInterpolationMode(g, 7)  # HighQualityBicubic
+                gdiplus.GdipDrawImageRect(g, icon_bmp, tx + 11.0, by + 1.0, 26.0, 26.0)
+            else:
+                self._fill_rrect(g, tx + 10.0, by, 28.0, 28.0, 8.0, _with_alpha(bc, 0.24))
+                self._stroke_rrect(g, tx + 10.0, by, 28.0, 28.0, 8.0, _with_alpha(bc, 0.65), 1.0)
+                self._text(g, app.name[:1].upper(), tx + 10.0, by, 28.0, 28.0, "bold", bc, "center")
+            self._text(g, app.name, tx + 46.0, ty, tw - 54.0, th_h, "bold", 0xF2FFFFFF, "left")
 
             if st.apps_edit:
                 self._add_hit(tx + tw - 22.0, ty + 4.0, 18.0, 18.0, "app_remove", i)
