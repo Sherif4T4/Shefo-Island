@@ -220,13 +220,15 @@ class MediaState:
 
 
 def format_speed(bps: float) -> str:
-    if bps < 1024.0:
-        return f"{int(bps)} B/s"
-    if bps < 1024.0 * 1024.0:
-        return f"{bps / 1024.0:.1f} KB/s"
-    if bps < 1024.0 * 1024.0 * 1024.0:
-        return f"{bps / (1024.0 * 1024.0):.2f} MB/s"
-    return f"{bps / (1024.0 * 1024.0 * 1024.0):.2f} GB/s"
+    kbps = max(0.0, bps) / 1024.0
+    if kbps < 100.0:
+        return f"{kbps:.1f} KB/s"
+    if kbps < 1024.0:
+        return f"{kbps:.0f} KB/s"
+    mbps = kbps / 1024.0
+    if mbps < 1024.0:
+        return f"{mbps:.2f} MB/s"
+    return f"{mbps / 1024.0:.2f} GB/s"
 
 
 def format_bytes(b: int) -> str:
