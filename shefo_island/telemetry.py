@@ -634,13 +634,28 @@ class TelemetryManager:
         if not ms.has_media or not ms.title or ms.app_name == "Audio":
             return
         key = f"{ms.artist}|{ms.title}".lower()
+        art_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland", "art_cache")
+        h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+        disk_path = os.path.join(art_dir, f"{h}.jpg")
+
         with self._art_lock:
             cached = self._art_cache.get(key)
             if cached is not None:
-                path, ver = cached
+                path, ver, failed_at = cached
                 if path and os.path.exists(path):
                     ms.art_path = path
                     ms.art_ver = ver
+                    return
+                # Retry failed lookups after 12 seconds instead of caching failure forever
+                if failed_at > 0 and (time.monotonic() - failed_at) < 12.0:
+                    return
+            # Instant load if already cached on disk from a previous session!
+            if os.path.exists(disk_path) and os.path.getsize(disk_path) > 512:
+                self._art_ver_counter += 1
+                ver = self._art_ver_counter
+                self._art_cache[key] = (disk_path, ver, 0.0)
+                ms.art_path = disk_path
+                ms.art_ver = ver
                 return
             if key in self._art_fetching:
                 return
@@ -656,11 +671,11 @@ class TelemetryManager:
                 q = " ".join(q_raw.split())
                 art_url = ""
 
-                # 1. Deezer public search (great coverage for indie/Spotify tracks like "brb.")
+                # 1. Deezer public search (great coverage for indie/Spotify tracks)
                 try:
                     durl = f"https://api.deezer.com/search?q={urllib.parse.quote(q)}&limit=1"
                     req = urllib.request.Request(durl, headers={"User-Agent": "ShefoIsland/1.0"})
-                    with urllib.request.urlopen(req, timeout=5) as resp:
+                    with urllib.request.urlopen(req, timeout=6) as resp:
                         ddata = json.loads(resp.read().decode("utf-8", errors="ignore"))
                     items = ddata.get("data") or []
                     if items and items[0].get("album"):
@@ -673,7 +688,7 @@ class TelemetryManager:
                     try:
                         iurl = f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}&entity=song&limit=1"
                         req = urllib.request.Request(iurl, headers={"User-Agent": "ShefoIsland/1.0"})
-                        with urllib.request.urlopen(req, timeout=5) as resp:
+                        with urllib.request.urlopen(req, timeout=6) as resp:
                             idata = json.loads(resp.read().decode("utf-8", errors="ignore"))
                         results = idata.get("results") or []
                         if results:
@@ -683,23 +698,20 @@ class TelemetryManager:
 
                 if art_url:
                     req2 = urllib.request.Request(art_url, headers={"User-Agent": "ShefoIsland/1.0"})
-                    with urllib.request.urlopen(req2, timeout=5) as r2:
+                    with urllib.request.urlopen(req2, timeout=6) as r2:
                         img_bytes = r2.read()
                     if len(img_bytes) > 512:
-                        art_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland", "art_cache")
                         os.makedirs(art_dir, exist_ok=True)
-                        h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
-                        out_p = os.path.join(art_dir, f"{h}.jpg")
-                        with open(out_p, "wb") as f:
+                        with open(disk_path, "wb") as f:
                             f.write(img_bytes)
-                        saved_path = out_p
+                        saved_path = disk_path
             except Exception:
                 pass
             finally:
                 with self._art_lock:
                     self._art_fetching.discard(key)
                     self._art_ver_counter += 1
-                    self._art_cache[key] = (saved_path, self._art_ver_counter)
+                    self._art_cache[key] = (saved_path, self._art_ver_counter, 0.0 if saved_path else time.monotonic())
 
         threading.Thread(target=worker, daemon=True).start()
 

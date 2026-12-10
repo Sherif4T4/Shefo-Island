@@ -274,6 +274,7 @@ class UiRenderer:
         # UnitPixel = 2; styles: 0=Regular, 1=Bold
         font_specs = {
             "title": (14.5, 1),
+            "lyric": (13.6, 1),
             "bold":  (12.2, 1),
             "sub":   (11.6, 0),
             "small": (10.8, 0),
@@ -739,11 +740,11 @@ class UiRenderer:
             tx = ax + art_sz + 9.0
             tw = (x + w - 38.0) - tx
             if h >= 40.0 and show_lyr:
-                # Two-line compact notch/pill: Song Name on top, live synced lyric line right underneath!
-                self._text(g, st.media.title, tx, y + 4.0, tw, 17.0, "bold", 0xFFFFFFFF, "left")
-                self._text(g, f"\u266b {st.media.lyrics.current_line}", tx, y + 21.0, tw, 16.0, "small", th.accent, "left")
+                # Apple Music / DynamicLake style: compact song title on top, BOLD bright lyric line below!
+                self._text(g, st.media.title, tx, y + 3.0, tw, 15.0, "small", 0xA8EBEBF5, "left")
+                self._text(g, f"\u266a {st.media.lyrics.current_line}", tx, y + 18.0, tw, 21.0, "lyric", 0xFFFFFFFF, "left")
             elif show_lyr:
-                self._text(g, f"{st.media.title} \u00b7 \u266b {st.media.lyrics.current_line}", tx, y, tw, h, "bold", 0xFFFFFFFF, "left")
+                self._text(g, f"\u266a {st.media.lyrics.current_line}", tx, y, tw, h, "lyric", 0xFFFFFFFF, "left")
             else:
                 sub_title = f"{st.media.title} \u00b7 {st.media.artist}" if st.media.artist else st.media.title
                 self._text(g, sub_title, tx, y, tw, h, "bold", 0xFFFFFFFF, "left")
@@ -958,20 +959,24 @@ class UiRenderer:
             self._text(g, st.media.artist or "Playing", rx, y + 40.0, rw - 46.0, 16.0, "sub", 0xB0EBEBF5, "left")
             self._draw_equalizer(g, x + w - 34.0, y + 28.0, 20.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, th.accent)
 
-            # Live Synced Lyrics Plugin Ticker (when enabled in Settings!)
+            # Apple Music / Karaoke-style Bold Synced Lyrics Spotlight
             if st.cfg and st.cfg.show_lyrics:
-                ly_box_y = y + 60.0
-                self._fill_rrect(g, rx, ly_box_y, rw, 36.0, 10.0, 0x10FFFFFF)
+                ly_box_y = y + 58.0
+                self._fill_rrect(g, rx, ly_box_y, rw, 42.0, 11.0, 0x14FFFFFF)
+                self._stroke_rrect(g, rx, ly_box_y, rw, 42.0, 11.0, 0x1AFFFFFF, 1.0)
+                # Accent highlight bar on left edge of active lyric box
+                bar_col = 0xFF30D158 if th.name == "Dark" else th.accent
+                self._fill_rrect(g, rx + 5.0, ly_box_y + 7.0, 3.0, 28.0, 1.5, bar_col)
                 lyr = st.media.lyrics
                 if lyr.found and lyr.current_line:
-                    self._text(g, f"\u266b {lyr.current_line}", rx + 10.0, ly_box_y + 2.0, rw - 20.0, 18.0, "bold", th.accent, "left")
+                    self._text(g, lyr.current_line, rx + 15.0, ly_box_y + 3.0, rw - 24.0, 21.0, "lyric", 0xFFFFFFFF, "left")
                     nxt = lyr.next_line or lyr.prev_line
                     if nxt:
-                        self._text(g, nxt, rx + 10.0, ly_box_y + 18.0, rw - 20.0, 16.0, "small", 0x7CEBEBF5, "left")
+                        self._text(g, nxt, rx + 15.0, ly_box_y + 22.0, rw - 24.0, 16.0, "small", 0x7CEBEBF5, "left")
                 elif lyr.loading:
-                    self._text(g, "Finding synced lyrics\u2026", rx + 10.0, ly_box_y, rw - 20.0, 36.0, "small", 0x80EBEBF5, "left")
+                    self._text(g, "\u266a  Loading synced lyrics\u2026", rx + 15.0, ly_box_y, rw - 24.0, 42.0, "bold", 0x8CEBEBF5, "left")
                 else:
-                    self._text(g, "No synced lyrics found for this track", rx + 10.0, ly_box_y, rw - 20.0, 36.0, "small", 0x60EBEBF5, "left")
+                    self._text(g, "\u266a  \u2022  \u2022  \u2022", rx + 15.0, ly_box_y, rw - 24.0, 42.0, "bold", 0x60EBEBF5, "left")
         else:
             self._text(g, "MEDIA CONTROLS", rx, y + 8.0, rw, 14.0, "tiny", 0x88EBEBF5, "left")
             self._text(g, "Nothing playing right now", rx, y + 24.0, rw, 24.0, "title", 0xFFFFFFFF, "left")
