@@ -1106,22 +1106,38 @@ class TelemetryManager:
         def worker():
             measured = -1.0
             try:
-                # Lightweight 1.5 MB Cloudflare edge payload (~2s on a 5 Mbps line, matches Fast.com)
-                url = "https://speed.cloudflare.com/__down?bytes=1500000"
-                req = urllib.request.Request(url, headers={"User-Agent": "ShefoIsland/1.0"})
-                t0 = time.perf_counter()
-                total = 0
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    while True:
-                        chunk = resp.read(32768)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if time.perf_counter() - t0 > 5.0:
-                            break
-                dt = time.perf_counter() - t0
-                if total > 32768 and dt > 0.05:
-                    measured = (total * 8.0) / (dt * 1_000_000.0)
+                # 3 parallel streams, timer starts AFTER TLS handshake & first byte (matches Fast.com / Speedtest!)
+                total_bytes = [0]
+                first_byte_t = [0.0]
+                lock = threading.Lock()
+                stop_t = time.perf_counter() + 4.5
+
+                def stream_worker():
+                    try:
+                        url = "https://speed.cloudflare.com/__down?bytes=4000000"
+                        req = urllib.request.Request(url, headers={"User-Agent": "ShefoIsland/1.0"})
+                        with urllib.request.urlopen(req, timeout=6) as resp:
+                            while time.perf_counter() < stop_t:
+                                chunk = resp.read(32768)
+                                if not chunk:
+                                    break
+                                now = time.perf_counter()
+                                with lock:
+                                    if first_byte_t[0] == 0.0:
+                                        first_byte_t[0] = now
+                                    else:
+                                        total_bytes[0] += len(chunk)
+                    except Exception:
+                        pass
+
+                threads = [threading.Thread(target=stream_worker, daemon=True) for _ in range(3)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=6.0)
+                end_t = time.perf_counter()
+                if first_byte_t[0] > 0.0 and end_t > first_byte_t[0] + 0.15 and total_bytes[0] > 32768:
+                    measured = (total_bytes[0] * 8.0) / ((end_t - first_byte_t[0]) * 1_000_000.0)
             except Exception:
                 pass
             finally:
