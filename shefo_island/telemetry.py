@@ -1142,7 +1142,7 @@ class TelemetryManager:
                     iphlpapi.IcmpCloseHandle(h_icmp)
             with self._net_meta_lock:
                 self._ping_ms = rtt
-            for _ in range(50):
+            for _ in range(150):
                 if not self._ping_running:
                     break
                 time.sleep(0.1)
