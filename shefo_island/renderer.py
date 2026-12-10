@@ -204,6 +204,7 @@ class RenderState:
     mode: str = "idle"      # idle | compact | toast | peek | expanded
     tab: int = 0            # 0=Media 1=Apps 2=Shelf 3=Timer 4=System 5=Settings
     pinned: bool = False
+    lyrics_pinned: bool = False
     apps_edit: bool = False
     idle_slide: int = 0     # 0=clock/wx, 1=wifi activity, 2=cpu/ram
     anim_time: float = 0.0
@@ -738,7 +739,19 @@ class UiRenderer:
                 self._draw_music_icon(g, ax + art_sz * 0.5, cy, art_sz * 0.27, th.accent)
 
             tx = ax + art_sz + 9.0
-            tw = (x + w - 38.0) - tx
+            # Right side: Pin button (sticks lyrics in notch) + live equalizer
+            pin_x = x + w - 28.0
+            pin_y = cy - 11.0
+            self._add_hit(pin_x, pin_y, 22.0, 22.0, "lyrics_pin")
+            hov_lp = (st.hover_id == "lyrics_pin")
+            pin_col = (0xFF30D158 if th.name == "Dark" else th.accent) if st.lyrics_pinned else (0xFFFFFFFF if hov_lp else 0x88FFFFFF)
+            if st.lyrics_pinned or hov_lp:
+                self._fill_rrect(g, pin_x, pin_y, 22.0, 22.0, 8.0,
+                                 _with_alpha(pin_col, 0.22) if st.lyrics_pinned else 0x1AFFFFFF)
+            self._draw_pin_icon(g, pin_x + 11.0, cy, 4.8, st.lyrics_pinned, pin_col)
+
+            eq_x = pin_x - 24.0
+            tw = (eq_x - 8.0) - tx
             if h >= 40.0 and show_lyr:
                 # Apple Music / DynamicLake style: compact song title on top, BOLD bright lyric line below!
                 self._text(g, st.media.title, tx, y + 3.0, tw, 15.0, "small", 0xA8EBEBF5, "left")
@@ -748,7 +761,7 @@ class UiRenderer:
             else:
                 sub_title = f"{st.media.title} \u00b7 {st.media.artist}" if st.media.artist else st.media.title
                 self._text(g, sub_title, tx, y, tw, h, "bold", 0xFFFFFFFF, "left")
-            self._draw_equalizer(g, x + w - 32.0, cy, 15.0, 4, True, st.media.audio_peak, st.anim_time, th.accent)
+            self._draw_equalizer(g, eq_x, cy, 15.0, 4, True, st.media.audio_peak, st.anim_time, th.accent)
         elif st.timer and st.timer.running:
             self._draw_clock_icon(g, x + pad + 8.0, cy, 6.8, 0xFFFF9F0A)
             lbl = ("Break" if st.timer.on_break else "Focus") if st.timer.focus_mode else "Timer"
