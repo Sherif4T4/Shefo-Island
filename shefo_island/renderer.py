@@ -590,8 +590,9 @@ class UiRenderer:
         gdiplus.GdipFillRectangle(g, lb, x, y, w, h)
         gdiplus.GdipDeleteBrush(lb)
 
-        # Smooth diagonal ambient accent glow spanning full capsule (zero tiling seam)
-        glow_a = 0.16 if st.mode in ("expanded", "peek") else 0.12
+        # Smooth diagonal ambient accent glow spanning full capsule (suppressed for Hard Dark OLED)
+        is_hard_dark = (th.name == "Hard Dark")
+        glow_a = 0.02 if is_hard_dark else (0.16 if st.mode in ("expanded", "peek") else 0.12)
         gl = ctypes.c_void_p()
         gp1, gp2 = PointF(x, y + h), PointF(x + w, y)
         gdiplus.GdipCreateLineBrush(ctypes.byref(gp1), ctypes.byref(gp2),
@@ -599,10 +600,11 @@ class UiRenderer:
         gdiplus.GdipFillRectangle(g, gl, x, y, w, h)
         gdiplus.GdipDeleteBrush(gl)
 
-        # Subtle top glass specular sheen
+        # Subtle top glass specular sheen (ultra-minimal in Hard Dark)
         sh = ctypes.c_void_p()
         sp1, sp2 = PointF(x, y), PointF(x, y + h * 0.42 + 1.0)
-        gdiplus.GdipCreateLineBrush(ctypes.byref(sp1), ctypes.byref(sp2), 0x16FFFFFF, 0x00FFFFFF, 3, ctypes.byref(sh))
+        gdiplus.GdipCreateLineBrush(ctypes.byref(sp1), ctypes.byref(sp2),
+                                    0x06FFFFFF if is_hard_dark else 0x16FFFFFF, 0x00FFFFFF, 3, ctypes.byref(sh))
         gdiplus.GdipFillRectangle(g, sh, x, y, w, h * 0.42)
         gdiplus.GdipDeleteBrush(sh)
 
