@@ -26,6 +26,9 @@ class SpotifyClient:
         self.expires_at = expires_at
         self._lock = threading.Lock()
         self._auth_in_progress = False
+        self._track_cache_key = ""
+        self._cached_track_id = ""
+        self._cached_liked = False
 
     def is_connected(self) -> bool:
         return bool(self.client_id and (self.refresh_token or self.access_token))
@@ -177,6 +180,74 @@ class SpotifyClient:
             return e.code, None
         except Exception:
             return 0, None
+
+    def prefetch_track_state_async(self, track_key: str, fallback_title: str = "", fallback_artist: str = "",
+                                   on_save: Optional[Callable[[], None]] = None,
+                                   on_ready: Optional[Callable[[str, bool], None]] = None) -> None:
+        if not self.is_connected() or not track_key:
+            return
+        with self._lock:
+            if track_key == self._track_cache_key and self._cached_track_id:
+                return
+            self._track_cache_key = track_key
+            self._cached_track_id = ""
+            self._cached_liked = False
+
+        def worker():
+            if not self._ensure_token(on_save):
+                return
+            tid = self._resolve_track_id(fallback_title, fallback_artist)
+            if not tid:
+                return
+            uri_q = urllib.parse.quote(f"spotify:track:{tid}", safe="")
+            c_chk, res_chk = self._api_request("GET", f"/me/library/contains?uris={uri_q}")
+            liked = bool(c_chk == 200 and isinstance(res_chk, list) and res_chk and res_chk[0])
+            with self._lock:
+                if self._track_cache_key == track_key:
+                    self._cached_track_id = tid
+                    self._cached_liked = liked
+            if on_ready:
+                on_ready(track_key, liked)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _resolve_track_id(self, fallback_title: str = "", fallback_artist: str = "") -> str:
+        code, cur = self._api_request("GET", "/me/player/currently-playing")
+        if code == 200 and cur and isinstance(cur.get("item"), dict) and cur["item"].get("id"):
+            return str(cur["item"]["id"])
+        if fallback_title:
+            q = f"{fallback_artist} {fallback_title}".strip()
+            code2, srch = self._api_request("GET", f"/search?q={urllib.parse.quote(q)}&type=track&limit=1")
+            if code2 == 200 and srch:
+                items = (srch.get("tracks") or {}).get("items") or []
+                if items and items[0].get("id"):
+                    return str(items[0]["id"])
+        return ""
+
+    def set_like_fast(self, track_key: str, want_liked: bool, fallback_title: str = "", fallback_artist: str = "",
+                      on_save: Optional[Callable[[], None]] = None) -> str:
+        """Single-request fast Like/Unlike using prefetched track_id. Returns 'liked', 'unliked', or 'error'."""
+        if not self._ensure_token(on_save):
+            return "auth_needed"
+        with self._lock:
+            tid = self._cached_track_id if self._track_cache_key == track_key else ""
+        if not tid:
+            tid = self._resolve_track_id(fallback_title, fallback_artist)
+            if tid:
+                with self._lock:
+                    self._track_cache_key = track_key
+                    self._cached_track_id = tid
+        if not tid:
+            return "error"
+
+        uri_q = urllib.parse.quote(f"spotify:track:{tid}", safe="")
+        method = "PUT" if want_liked else "DELETE"
+        code, _ = self._api_request(method, f"/me/library?uris={uri_q}")
+        if code in (200, 204):
+            with self._lock:
+                self._cached_liked = want_liked
+            return "liked" if want_liked else "unliked"
+        return "error"
 
     def toggle_like_current_track(self, fallback_title: str = "", fallback_artist: str = "",
                                   on_save: Optional[Callable[[], None]] = None) -> str:

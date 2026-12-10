@@ -638,6 +638,23 @@ class IslandApp:
         self.tel.poll_fast(self.sys)
         self.media = self.tel.poll_media()
 
+        if self.media.has_media and self.media.title and self.media.app_name != "Audio":
+            key = f"{self.media.artist}|{self.media.title}".lower()
+            if self.spotify.is_connected() and key != getattr(self, "_last_sp_prefetch_key", ""):
+                self._last_sp_prefetch_key = key
+
+                def on_prefetch(k: str, is_liked: bool):
+                    if is_liked:
+                        self._liked_keys.add(k)
+                    else:
+                        self._liked_keys.discard(k)
+                    user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0)
+
+                self.spotify.prefetch_track_state_async(
+                    key, self.media.title, self.media.artist,
+                    on_save=self._save_spotify_tokens, on_ready=on_prefetch,
+                )
+
         if self.media.has_media and self.media.is_playing and self.media.title:
             key = f"{self.media.app_name}|{self.media.title}"
             if key != self._last_peek_key:
@@ -842,9 +859,17 @@ class IslandApp:
                 self._pending_like_title = title_snap
 
                 if self.spotify.is_connected():
+                    # Optimistic instant UI flip (0ms feedback!) + single PUT/DELETE call in background
+                    want_liked = (key not in self._liked_keys)
+                    if want_liked:
+                        self._liked_keys.add(key)
+                    else:
+                        self._liked_keys.discard(key)
+                    self._render_now()
+
                     def api_worker():
-                        res = self.spotify.toggle_like_current_track(
-                            title_snap, artist_snap, on_save=self._save_spotify_tokens
+                        res = self.spotify.set_like_fast(
+                            key, want_liked, title_snap, artist_snap, on_save=self._save_spotify_tokens
                         )
                         code = 1 if res == "liked" else (2 if res == "unliked" else 3)
                         user32.PostMessageW(self.hwnd, WM_APP_LIKE_RESULT, code, 0)
