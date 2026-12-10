@@ -1222,21 +1222,35 @@ class UiRenderer:
                 gdiplus.GdipDeletePath(fp)
                 gdiplus.GdipDeletePath(lp)
 
-            # PHY link speed & Live ICMP Ping
-            meta = f"{net.wifi_gen} \u00b7 {net.link_mbps} Mbps" if (conn and net.link_mbps > 0) else ("Connected" if conn else "No network")
-            self._text(g, meta, c1x + 12.0, y + 96.0, c1w - 78.0, 15.0, "tiny", 0x90EBEBF5, "left")
+            # Real Internet Speed (Mbps, click to re-test!) & Live ICMP Ping
+            spd_x, spd_y, spd_w, spd_h = c1x + 12.0, y + 94.0, c1w - 78.0, 18.0
+            self._add_hit(spd_x, spd_y, spd_w, spd_h, "speed_test")
+            hov_sp = (st.hover_id == "speed_test")
+            if net.speed_testing:
+                spd_lbl = "Testing speed\u2026"
+                spd_col = th.accent
+            elif conn and net.speed_mbps > 0:
+                spd_lbl = f"\u26a1 {net.speed_mbps:.1f} Mbps \u00b7 Retest"
+                spd_col = 0xFFFFFFFF if hov_sp else 0xD8EBEBF5
+            else:
+                spd_lbl = f"{net.wifi_gen} \u00b7 Click to test" if conn else "No network"
+                spd_col = th.accent if hov_sp else 0x90EBEBF5
+            if hov_sp:
+                self._fill_rrect(g, spd_x - 4.0, spd_y, spd_w + 4.0, spd_h, 6.0, 0x18FFFFFF)
+            self._text(g, spd_lbl, spd_x, spd_y, spd_w, spd_h, "tiny", spd_col, "left")
+
             if conn and net.ping_ms >= 0:
                 p_col = 0xFF30D158 if net.ping_ms < 50 else (0xFFFF9F0A if net.ping_ms < 120 else 0xFFFF453A)
-                self._text(g, f"{net.ping_ms} ms", c1x + c1w - 66.0, y + 96.0, 54.0, 15.0, "tiny", p_col, "right")
+                self._text(g, f"{net.ping_ms} ms", c1x + c1w - 66.0, y + 95.0, 54.0, 16.0, "tiny", p_col, "right")
             else:
-                self._text(g, "-- ms", c1x + c1w - 66.0, y + 96.0, 54.0, 15.0, "tiny", 0x60EBEBF5, "right")
+                self._text(g, "-- ms", c1x + c1w - 66.0, y + 95.0, 54.0, 16.0, "tiny", 0x60EBEBF5, "right")
 
             # Current IP Location & Public IP
             if net.ip_location or net.public_ip:
                 ip_line = f"{net.ip_location} \u00b7 {net.public_ip}" if (net.ip_location and net.public_ip) else (net.ip_location or net.public_ip)
             else:
                 ip_line = "Detecting IP location\u2026"
-            self._text(g, ip_line, c1x + 12.0, y + 112.0, c1w - 24.0, 15.0, "tiny", 0xA8EBEBF5, "left")
+            self._text(g, ip_line, c1x + 12.0, y + 114.0, c1w - 24.0, 15.0, "tiny", 0xA8EBEBF5, "left")
 
             # Compact Weather footer
             self._line(g, c1x + 10.0, y + h - 34.0, c1x + c1w - 10.0, y + h - 34.0, 0x16FFFFFF, 1.0)

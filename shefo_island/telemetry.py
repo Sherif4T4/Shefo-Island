@@ -164,6 +164,8 @@ class WifiTelemetry:
     total_rx: int = 0
     total_tx: int = 0
     ping_ms: int = -1              # live ICMP ping to 1.1.1.1 (-1 if unavailable)
+    speed_mbps: float = -1.0       # measured real internet download speed (Mbps)
+    speed_testing: bool = False
     public_ip: str = ""            # e.g. "156.x.x.x"
     ip_location: str = ""          # e.g. "Cairo, EG"
     history: List[float] = field(default_factory=lambda: [0.0] * 28)
@@ -315,6 +317,8 @@ class TelemetryManager:
         self._weather = WeatherData()
         self._net_meta_lock = threading.Lock()
         self._ping_ms = -1
+        self._speed_mbps = -1.0
+        self._speed_testing = False
         self._public_ip = ""
         self._ip_location = ""
         self._ping_running = True
@@ -860,9 +864,48 @@ class TelemetryManager:
         w.history_head = self._net_head
         with self._net_meta_lock:
             w.ping_ms = self._ping_ms if w.internet_connected else -1
+            w.speed_mbps = self._speed_mbps if w.internet_connected else -1.0
+            w.speed_testing = self._speed_testing
             w.public_ip = self._public_ip
             w.ip_location = self._ip_location
         out.net = w
+
+    def run_speed_test_async(self, on_done=None) -> None:
+        with self._net_meta_lock:
+            if self._speed_testing:
+                return
+            self._speed_testing = True
+
+        def worker():
+            measured = -1.0
+            try:
+                # Lightweight 1.5 MB Cloudflare edge payload (~2s on a 5 Mbps line, matches Fast.com)
+                url = "https://speed.cloudflare.com/__down?bytes=1500000"
+                req = urllib.request.Request(url, headers={"User-Agent": "ShefoIsland/1.0"})
+                t0 = time.perf_counter()
+                total = 0
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    while True:
+                        chunk = resp.read(32768)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if time.perf_counter() - t0 > 5.0:
+                            break
+                dt = time.perf_counter() - t0
+                if total > 32768 and dt > 0.05:
+                    measured = (total * 8.0) / (dt * 1_000_000.0)
+            except Exception:
+                pass
+            finally:
+                with self._net_meta_lock:
+                    if measured > 0:
+                        self._speed_mbps = measured
+                    self._speed_testing = False
+                if on_done:
+                    on_done()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _ping_worker(self) -> None:
         # Native zero-subprocess ICMP echo to 1.1.1.1 every 5 seconds

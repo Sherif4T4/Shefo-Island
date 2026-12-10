@@ -316,6 +316,7 @@ class IslandApp:
             self._prev_charging = self.sys.battery_charging
 
         self.tel.refresh_weather_async(self.cfg.weather_city, on_ready=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
+        self.tel.run_speed_test_async(on_done=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
 
         user32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
         self._render_now()
@@ -680,6 +681,7 @@ class IslandApp:
         if self._weather_sec >= 1800:
             self._weather_sec = 0
             self.tel.refresh_weather_async(self.cfg.weather_city, on_ready=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
+        self.tel.run_speed_test_async(on_done=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
 
         self._compute_targets()
         if self.media.has_media and self.media.is_playing and (self.mode in ("compact", "peek") or (self.mode == "expanded" and self.tab == 0)):
@@ -835,6 +837,9 @@ class IslandApp:
             self._show_toast("clip", "Copied from history", "Ready to paste", -1.0, 0xFF38BDF8, 1.5)
         elif hid == "clip_clear":
             self.clips.clear()
+        elif hid == "speed_test":
+            self.tel.run_speed_test_async(on_done=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
+            self.sys.net.speed_testing = True
         elif hid == "theme":
             self.cfg.theme_index = idx
             save_config(self.cfg)
