@@ -156,7 +156,12 @@ class SpotifyClient:
 
     def _api_request(self, method: str, path: str, body: Optional[dict] = None) -> Tuple[int, Optional[dict]]:
         url = f"https://api.spotify.com/v1{path}"
-        data = json.dumps(body).encode("utf-8") if body is not None else None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+        elif method in ("PUT", "POST", "DELETE"):
+            data = b""
+        else:
+            data = None
         headers = {
             "Authorization": f"Bearer {self.access_token}",
             "User-Agent": "ShefoIsland/1.0",
@@ -197,13 +202,14 @@ class SpotifyClient:
         if not track_id:
             return "error"
 
-        # 3. Check whether track is already in Liked Songs
-        c_chk, res_chk = self._api_request("GET", f"/me/tracks/contains?ids={track_id}")
+        # 3. Check & toggle via Spotify's unified Library API (/v1/me/library)
+        uri_q = urllib.parse.quote(f"spotify:track:{track_id}", safe="")
+        c_chk, res_chk = self._api_request("GET", f"/me/library/contains?uris={uri_q}")
         already_liked = bool(c_chk == 200 and isinstance(res_chk, list) and res_chk and res_chk[0])
 
         if already_liked:
-            c_del, _ = self._api_request("DELETE", f"/me/tracks?ids={track_id}")
+            c_del, _ = self._api_request("DELETE", f"/me/library?uris={uri_q}")
             return "unliked" if c_del in (200, 204) else "error"
         else:
-            c_put, _ = self._api_request("PUT", f"/me/tracks?ids={track_id}")
+            c_put, _ = self._api_request("PUT", f"/me/library?uris={uri_q}")
             return "liked" if c_put in (200, 204) else "error"
