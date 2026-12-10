@@ -344,6 +344,8 @@ class TelemetryManager:
         self._lyrics_track_key = ""
         self._lyrics_elapsed = 0.0
         self._lyrics_last_t = time.monotonic()
+        self._smtc_last_raw_pos = -1.0
+        self._smtc_last_tl_upd = -1.0
 
         self._art_lock = threading.Lock()
         self._art_cache: dict = {}     # key -> local file path
@@ -527,10 +529,8 @@ class TelemetryManager:
             ms.title = str(smtc.get("title", "")).strip()
             ms.artist = str(smtc.get("artist", "")).strip()
             dur = float(smtc.get("dur", 0.0) or 0.0)
-            pos = float(smtc.get("pos", 0.0) or 0.0)
-            if ms.is_playing and smtc_t > 0:
-                pos = min(dur if dur > 0 else pos + 5.0, pos + max(0.0, time.monotonic() - smtc_t))
-            ms.position_sec = max(0.0, pos)
+            raw_pos = float(smtc.get("pos", 0.0) or 0.0)
+            tl_upd = float(smtc.get("tl_upd", 0.0) or 0.0)
             ms.duration_sec = max(0.0, dur)
             ms.art_ver = int(smtc.get("art_ver", 0) or 0)
             ap = str(smtc.get("art", "") or "")
@@ -538,7 +538,8 @@ class TelemetryManager:
                 ms.art_path = ap
             else:
                 self._ensure_artwork_for_media(ms)
-            self._update_lyrics_for_media(ms)
+            self._update_lyrics_for_media(ms, raw_pos=raw_pos, tl_upd=tl_upd)
+            ms.position_sec = self._lyrics_elapsed
             self._media = ms
             return ms
 
@@ -702,7 +703,7 @@ class TelemetryManager:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _update_lyrics_for_media(self, ms: MediaState) -> None:
+    def _update_lyrics_for_media(self, ms: MediaState, raw_pos: float = -1.0, tl_upd: float = 0.0) -> None:
         now = time.monotonic()
         dt = max(0.0, min(2.0, now - self._lyrics_last_t))
         self._lyrics_last_t = now
@@ -712,14 +713,29 @@ class TelemetryManager:
             return
 
         key = f"{ms.artist}|{ms.title}".lower()
-        if key != self._lyrics_track_key:
+        track_changed = (key != self._lyrics_track_key)
+        if track_changed:
             self._lyrics_track_key = key
-            self._lyrics_elapsed = ms.position_sec if ms.position_sec > 0.1 else 0.0
-        elif ms.position_sec > 0.1:
-            # Lock onto exact SMTC playback timeline (handles seeking & mid-song join!)
-            self._lyrics_elapsed = ms.position_sec
-        elif ms.is_playing:
-            self._lyrics_elapsed += dt
+            self._smtc_last_raw_pos = raw_pos
+            self._smtc_last_tl_upd = tl_upd
+            if raw_pos >= 0.0:
+                extra = max(0.0, min(ms.duration_sec or 600.0, time.time() - tl_upd)) if (ms.is_playing and tl_upd > 1_000_000_000) else 0.0
+                self._lyrics_elapsed = raw_pos + extra
+            else:
+                self._lyrics_elapsed = 0.0
+        else:
+            # Only re-anchor when SMTC actually reports a NEW seek/timeline update (never reset on frozen pos!)
+            pos_changed = (raw_pos >= 0.0 and (abs(raw_pos - self._smtc_last_raw_pos) > 0.5 or
+                                               (tl_upd > 1_000_000_000 and abs(tl_upd - self._smtc_last_tl_upd) > 0.5)))
+            if pos_changed:
+                self._smtc_last_raw_pos = raw_pos
+                self._smtc_last_tl_upd = tl_upd
+                extra = max(0.0, min(ms.duration_sec or 600.0, time.time() - tl_upd)) if (ms.is_playing and tl_upd > 1_000_000_000) else 0.0
+                self._lyrics_elapsed = raw_pos + extra
+            elif ms.is_playing:
+                self._lyrics_elapsed += dt
+                if ms.duration_sec > 1.0:
+                    self._lyrics_elapsed = min(ms.duration_sec, self._lyrics_elapsed)
 
         with self._lyrics_lock:
             cached = self._lyrics_cache.get(key)

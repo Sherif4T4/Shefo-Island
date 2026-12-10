@@ -591,6 +591,13 @@ class IslandApp:
                                  0xFF38BDF8 if num else 0xFF94A3B8, 1.5)
         self._prev_caps, self._prev_num = caps, num
 
+        # Fast 220ms synced lyrics progression while playing!
+        if self.media.has_media and self.media.is_playing and self.cfg.show_lyrics:
+            prev_line = self.media.lyrics.current_line
+            self.media = self.tel.poll_media()
+            if self.media.lyrics.current_line != prev_line and not self.anim_running:
+                self._render_now()
+
     def _tick_1s(self) -> None:
         # 1. Fullscreen hide + Browser address bar / VS Code smart offset
         fs = bool(self.cfg.hide_in_fullscreen and not self.expanded and TelemetryManager.is_foreground_fullscreen(self.hwnd))
