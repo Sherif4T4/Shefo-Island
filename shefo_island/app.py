@@ -196,6 +196,7 @@ class IslandApp:
         self.toast = ToastState()
         self.timer = TimerState()
         self.clips: List[str] = []
+        self._liked_keys: set = set()
 
         self.mode = "idle"
         self.tab = 0
@@ -497,11 +498,13 @@ class IslandApp:
             user32.ShowWindow(self.hwnd, 4)
 
         vol, muted = self.tel.get_volume()
+        cur_track_key = f"{self.media.artist}|{self.media.title}".lower() if (self.media.has_media and self.media.title) else ""
         st = RenderState(
             mode=self.mode,
             tab=self.tab,
             pinned=self.pinned,
             lyrics_pinned=self.cfg.lyrics_pinned,
+            media_liked=(cur_track_key in self._liked_keys),
             apps_edit=self.apps_edit,
             idle_slide=self.idle_slide,
             anim_time=self.anim_time,
@@ -818,6 +821,24 @@ class IslandApp:
             self.apps_edit = False
         elif hid == "pin":
             self.pinned = not self.pinned
+        elif hid == "lyrics_pin":
+            # Media-tab own pin: sticks ONLY the collapsed media/lyrics notch (not the whole expanded card!)
+            self.cfg.lyrics_pinned = not self.cfg.lyrics_pinned
+            save_config(self.cfg)
+        elif hid == "media_like":
+            if self.media.has_media and self.media.title:
+                key = f"{self.media.artist}|{self.media.title}".lower()
+                ok = self.tel.media_like_spotify(self.media.app_name)
+                if key in self._liked_keys:
+                    self._liked_keys.discard(key)
+                    if ok:
+                        self._show_toast("clip", "Removed from Liked", self.media.title, -1.0, 0xFFA1A1AA, 1.8)
+                else:
+                    self._liked_keys.add(key)
+                    if ok:
+                        self._show_toast("clip", "Saved to Liked Songs", self.media.title, -1.0, 0xFF1DB954, 2.0)
+                    else:
+                        self._show_toast("clip", "Open Spotify to like", self.media.title, -1.0, 0xFFF59E0B, 2.0)
         elif hid == "settings":
             self.tab = 4 if self.tab == 5 else 5
         elif hid == "media_prev":
