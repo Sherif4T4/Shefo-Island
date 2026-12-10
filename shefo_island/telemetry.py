@@ -768,8 +768,9 @@ class TelemetryManager:
 
         t = self._lyrics_elapsed
         idx = 0
+        # Slight 0.5s karaoke visual lead so each line appears right on the beat
         for i, (ts, _) in enumerate(lines):
-            if ts <= t + 0.35:
+            if ts <= t + 0.50:
                 idx = i
             else:
                 break

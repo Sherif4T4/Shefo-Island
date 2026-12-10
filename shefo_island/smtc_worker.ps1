@@ -95,5 +95,5 @@ while ($true) {
         [Console]::Out.WriteLine('{"has":false,"playing":false}')
         [Console]::Out.Flush()
     }
-    Start-Sleep -Milliseconds 850
+    Start-Sleep -Milliseconds 350
 }

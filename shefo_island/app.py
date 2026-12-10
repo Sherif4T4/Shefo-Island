@@ -325,7 +325,7 @@ class IslandApp:
         self._render_now()
 
         user32.SetTimer(self.hwnd, TIMER_POLL_1S, 1000, None)
-        user32.SetTimer(self.hwnd, TIMER_FAST_250, 220, None)
+        user32.SetTimer(self.hwnd, TIMER_FAST_250, 120, None)
         return True
 
     def run(self) -> int:
@@ -591,13 +591,18 @@ class IslandApp:
                                  0xFF38BDF8 if num else 0xFF94A3B8, 1.5)
         self._prev_caps, self._prev_num = caps, num
 
-        # Fast 220ms synced lyrics & album artwork arrival refresh!
+        # Fast 120ms synced lyrics & album artwork arrival refresh!
         if self.media.has_media:
             prev_line = self.media.lyrics.current_line
+            prev_found = self.media.lyrics.found
             prev_art = self.media.art_ver
             self.media = self.tel.poll_media()
-            if (self.media.lyrics.current_line != prev_line or self.media.art_ver != prev_art) and not self.anim_running:
-                self._render_now()
+            if (self.media.lyrics.current_line != prev_line or
+                    self.media.lyrics.found != prev_found or
+                    self.media.art_ver != prev_art):
+                self._compute_targets()
+                if not self.anim_running:
+                    self._render_now()
 
     def _tick_1s(self) -> None:
         # 1. Fullscreen hide + Browser address bar / VS Code smart offset
