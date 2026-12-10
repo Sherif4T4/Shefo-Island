@@ -3,6 +3,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -197,6 +198,17 @@ class WeatherData:
 
 
 @dataclass
+class LyricsState:
+    track_key: str = ""
+    loading: bool = False
+    found: bool = False
+    synced: bool = False
+    prev_line: str = ""
+    current_line: str = ""
+    next_line: str = ""
+
+
+@dataclass
 class MediaState:
     has_media: bool = False
     is_playing: bool = False
@@ -204,6 +216,7 @@ class MediaState:
     artist: str = ""
     app_name: str = ""
     audio_peak: float = 0.0
+    lyrics: LyricsState = field(default_factory=LyricsState)
 
 
 def format_speed(bps: float) -> str:
@@ -305,8 +318,14 @@ class TelemetryManager:
         self._ping_running = True
         threading.Thread(target=self._ping_worker, daemon=True).start()
 
-        # Media cache
+        # Media & Synced Lyrics Plugin (LRCLIB)
         self._media = MediaState()
+        self._lyrics_lock = threading.Lock()
+        self._lyrics_cache: dict = {}  # key -> (synced_bool, List[(sec, line)])
+        self._lyrics_fetching: set = set()
+        self._lyrics_track_key = ""
+        self._lyrics_elapsed = 0.0
+        self._lyrics_last_t = time.monotonic()
 
     def _init_audio(self) -> None:
         p_enum = ctypes.c_void_p()
@@ -476,8 +495,133 @@ class TelemetryManager:
             ms.app_name = "Audio"
             ms.title = "System Audio Playing"
             ms.artist = "Active media stream"
+        self._update_lyrics_for_media(ms)
         self._media = ms
         return ms
+
+    @staticmethod
+    def _clean_track_text(s: str) -> str:
+        s = re.sub(r"\s*[\(\[](?:official|lyric|lyrics|audio|video|hd|4k|remaster|feat\.?|ft\.?)[^\)\]]*[\)\]]", "", s, flags=re.IGNORECASE)
+        return " ".join(s.split()).strip()
+
+    @staticmethod
+    def _parse_lrc(lrc_text: str) -> List[Tuple[float, str]]:
+        lines: List[Tuple[float, str]] = []
+        pat = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
+        for raw in lrc_text.splitlines():
+            matches = list(pat.finditer(raw))
+            if not matches:
+                continue
+            lyric = pat.sub("", raw).strip()
+            if not lyric:
+                continue
+            for m in matches:
+                mm = int(m.group(1))
+                ss = int(m.group(2))
+                frac = m.group(3) or "0"
+                ms_val = int(frac.ljust(3, "0")[:3]) / 1000.0
+                lines.append((mm * 60.0 + ss + ms_val, lyric))
+        lines.sort(key=lambda x: x[0])
+        return lines
+
+    def _fetch_lyrics_async(self, key: str, artist: str, title: str) -> None:
+        def worker():
+            clean_t = self._clean_track_text(title)
+            clean_a = self._clean_track_text(artist)
+            # If YouTube title has "Artist - Track", split it
+            if (not clean_a or clean_a.lower() in ("browser", "youtube", "youtube music")) and " - " in clean_t:
+                p1, p2 = clean_t.split(" - ", 1)
+                clean_a, clean_t = p1.strip(), p2.strip()
+
+            synced = False
+            parsed: List[Tuple[float, str]] = []
+            try:
+                urls = []
+                if clean_a and clean_t:
+                    urls.append(
+                        "https://lrclib.net/api/get?"
+                        f"artist_name={urllib.parse.quote(clean_a)}&track_name={urllib.parse.quote(clean_t)}"
+                    )
+                q = f"{clean_a} {clean_t}".strip() or title
+                urls.append(f"https://lrclib.net/api/search?q={urllib.parse.quote(q)}")
+
+                for url in urls:
+                    try:
+                        req = urllib.request.Request(url, headers={"User-Agent": "ShefoIsland/1.0 (https://github.com/Sherif4T4/Shefo-Island)"})
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                        item = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
+                        if not item:
+                            continue
+                        if item.get("syncedLyrics"):
+                            parsed = self._parse_lrc(str(item["syncedLyrics"]))
+                            if parsed:
+                                synced = True
+                                break
+                        if item.get("plainLyrics") and not parsed:
+                            raw_lines = [ln.strip() for ln in str(item["plainLyrics"]).splitlines() if ln.strip()]
+                            parsed = [(i * 4.2, ln) for i, ln in enumerate(raw_lines)]
+                            if parsed:
+                                synced = False
+                                break
+                    except Exception:
+                        continue
+            finally:
+                with self._lyrics_lock:
+                    self._lyrics_fetching.discard(key)
+                    if len(self._lyrics_cache) >= 30:
+                        self._lyrics_cache.pop(next(iter(self._lyrics_cache)))
+                    self._lyrics_cache[key] = (synced, parsed)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_lyrics_for_media(self, ms: MediaState) -> None:
+        now = time.monotonic()
+        dt = max(0.0, min(2.0, now - self._lyrics_last_t))
+        self._lyrics_last_t = now
+
+        if not ms.has_media or not ms.title or ms.app_name == "Audio":
+            ms.lyrics = LyricsState()
+            return
+
+        key = f"{ms.artist}|{ms.title}".lower()
+        if key != self._lyrics_track_key:
+            self._lyrics_track_key = key
+            self._lyrics_elapsed = 0.0
+        elif ms.is_playing:
+            self._lyrics_elapsed += dt
+
+        with self._lyrics_lock:
+            cached = self._lyrics_cache.get(key)
+            fetching = key in self._lyrics_fetching
+            if cached is None and not fetching:
+                self._lyrics_fetching.add(key)
+                self._fetch_lyrics_async(key, ms.artist, ms.title)
+                fetching = True
+
+        if cached is None:
+            ms.lyrics = LyricsState(track_key=key, loading=fetching)
+            return
+
+        synced, lines = cached
+        if not lines:
+            ms.lyrics = LyricsState(track_key=key, loading=False, found=False)
+            return
+
+        t = self._lyrics_elapsed
+        idx = 0
+        for i, (ts, _) in enumerate(lines):
+            if ts <= t + 0.35:
+                idx = i
+            else:
+                break
+        prev_l = lines[idx - 1][1] if idx > 0 else ""
+        cur_l = lines[idx][1]
+        next_l = lines[idx + 1][1] if idx + 1 < len(lines) else ""
+        ms.lyrics = LyricsState(
+            track_key=key, loading=False, found=True, synced=synced,
+            prev_line=prev_l, current_line=cur_l, next_line=next_l,
+        )
 
     # ---------- CPU / RAM / Battery / Privacy ----------
     def _poll_cpu_ram(self, out: SystemTelemetry) -> None:
@@ -874,3 +1018,29 @@ class TelemetryManager:
             return False
         return (wr.left <= mi.rcMonitor.left and wr.top <= mi.rcMonitor.top and
                 wr.right >= mi.rcMonitor.right and wr.bottom >= mi.rcMonitor.bottom)
+
+    @staticmethod
+    def get_foreground_app_offset_dip(self_hwnd: int) -> float:
+        fg = user32.GetForegroundWindow()
+        if not fg or fg == self_hwnd:
+            return 0.0
+        pid = ctypes.c_uint32(0)
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if not pid.value:
+            return 0.0
+        hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not hproc:
+            return 0.0
+        try:
+            pbuf = ctypes.create_unicode_buffer(260)
+            psz = ctypes.c_uint32(260)
+            if not kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psz)):
+                return 0.0
+            exe = os.path.basename(pbuf.value).lower()
+            if exe in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe"):
+                return 42.0  # Lives neatly inside the browser address bar!
+            if exe in ("code.exe", "code - insiders.exe", "cursor.exe"):
+                return 36.0  # Lives neatly below VS Code title/command bar!
+            return 0.0
+        finally:
+            kernel32.CloseHandle(hproc)
