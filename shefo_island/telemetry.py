@@ -453,78 +453,31 @@ class TelemetryManager:
         user32.keybd_event(0xB1, 0, 2, 0)
 
     @staticmethod
-    def media_like_spotify(app_name: str = "") -> bool:
-        # Sends Spotify's official Save-to-Liked-Songs shortcut (Alt+Shift+B) to Spotify Desktop or Web Player!
-        prev_fg = user32.GetForegroundWindow()
-        target_hwnd = 0
-        lo_app = (app_name or "").lower()
+    def media_like_spotify_async(app_name: str = "", title: str = "", on_result=None) -> None:
+        # Uses Windows UI Automation (spotify_like.ps1) to directly invoke Spotify's real
+        # "Add to Liked Songs" / "Save to Your Library" button — avoids Brave eating Alt+Shift+B!
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spotify_like.ps1")
 
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-        candidates: List[Tuple[int, int]] = []  # (priority, hwnd)
-
-        def enum_cb(hwnd, _lp):
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            pid = ctypes.c_uint32(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            hproc = kernel32.OpenProcess(0x1000, False, pid.value)
-            if not hproc:
-                return True
+        def worker():
+            res = "not_found"
             try:
-                pbuf = ctypes.create_unicode_buffer(260)
-                psz = ctypes.c_uint32(260)
-                if not kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psz)):
-                    return True
-                exe = os.path.basename(pbuf.value).lower()
-                ln = user32.GetWindowTextLengthW(hwnd)
-                title = ""
-                if 0 < ln < 300:
-                    tbuf = ctypes.create_unicode_buffer(ln + 1)
-                    user32.GetWindowTextW(hwnd, tbuf, ln + 1)
-                    title = tbuf.value.lower()
-                if exe == "spotify.exe":
-                    candidates.append((0, hwnd))
-                elif "spotify" in title and exe in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"):
-                    candidates.append((1, hwnd))
-                elif lo_app and lo_app in exe and exe in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe"):
-                    candidates.append((2, hwnd))
-            finally:
-                kernel32.CloseHandle(hproc)
-            return True
-
-        try:
-            user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
-        except Exception:
-            pass
-
-        if not candidates:
-            return False
-        candidates.sort(key=lambda x: x[0])
-        target_hwnd = candidates[0][1]
-
-        def send_shortcut():
-            try:
-                user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE if minimized
-                user32.SetForegroundWindow(target_hwnd)
-                time.sleep(0.08)
-                # Alt + Shift + B (Spotify's built-in "Save to Liked Songs" shortcut)
-                VK_MENU, VK_SHIFT, VK_B = 0x12, 0x10, 0x42
-                KEYUP = 0x0002
-                user32.keybd_event(VK_MENU, 0, 0, 0)
-                user32.keybd_event(VK_SHIFT, 0, 0, 0)
-                user32.keybd_event(VK_B, 0, 0, 0)
-                time.sleep(0.04)
-                user32.keybd_event(VK_B, 0, KEYUP, 0)
-                user32.keybd_event(VK_SHIFT, 0, KEYUP, 0)
-                user32.keybd_event(VK_MENU, 0, KEYUP, 0)
-                time.sleep(0.05)
-                if prev_fg and prev_fg != target_hwnd and user32.IsWindow(prev_fg):
-                    user32.SetForegroundWindow(prev_fg)
+                if os.path.exists(script):
+                    out = subprocess.check_output(
+                        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                         "-File", script, "-AppName", app_name or "", "-TrackTitle", title or ""],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        timeout=6,
+                        creationflags=0x08000000,  # CREATE_NO_WINDOW
+                    ).strip().lower()
+                    if out in ("liked", "unliked"):
+                        res = out
             except Exception:
                 pass
+            if on_result:
+                on_result(res)
 
-        threading.Thread(target=send_shortcut, daemon=True).start()
-        return True
+        threading.Thread(target=worker, daemon=True).start()
 
     @staticmethod
     def _friendly_smtc_app(aumid: str) -> str:

@@ -153,6 +153,7 @@ WM_CLIPBOARDUPDATE = 0x031D
 WM_APP_TRAY = 0x8000 + 20
 WM_APP_WEATHER = 0x8000 + 21
 WM_APP_WAKE = 0x8000 + 22
+WM_APP_LIKE_RESULT = 0x8000 + 23
 
 TIMER_POLL_1S = 1
 TIMER_FAST_250 = 2
@@ -828,17 +829,15 @@ class IslandApp:
         elif hid == "media_like":
             if self.media.has_media and self.media.title:
                 key = f"{self.media.artist}|{self.media.title}".lower()
-                ok = self.tel.media_like_spotify(self.media.app_name)
-                if key in self._liked_keys:
-                    self._liked_keys.discard(key)
-                    if ok:
-                        self._show_toast("clip", "Removed from Liked", self.media.title, -1.0, 0xFFA1A1AA, 1.8)
-                else:
-                    self._liked_keys.add(key)
-                    if ok:
-                        self._show_toast("clip", "Saved to Liked Songs", self.media.title, -1.0, 0xFF1DB954, 2.0)
-                    else:
-                        self._show_toast("clip", "Open Spotify to like", self.media.title, -1.0, 0xFFF59E0B, 2.0)
+                title_snap = self.media.title
+                self._pending_like_key = key
+                self._pending_like_title = title_snap
+
+                def on_done(res: str):
+                    code = 1 if res == "liked" else (2 if res == "unliked" else 0)
+                    user32.PostMessageW(self.hwnd, WM_APP_LIKE_RESULT, code, 0)
+
+                self.tel.media_like_spotify_async(self.media.app_name, self.media.title, on_result=on_done)
         elif hid == "settings":
             self.tab = 4 if self.tab == 5 else 5
         elif hid == "media_prev":
@@ -1220,6 +1219,21 @@ class IslandApp:
                 self._update_window_pos()
                 self._compute_targets()
                 self._start_anim()
+                return 0
+            elif msg == WM_APP_LIKE_RESULT:
+                key = getattr(self, "_pending_like_key", "")
+                title = getattr(self, "_pending_like_title", "")
+                if wp == 1:
+                    if key:
+                        self._liked_keys.add(key)
+                    self._show_toast("clip", "Saved to Liked Songs", title, -1.0, 0xFF1DB954, 2.0)
+                elif wp == 2:
+                    if key:
+                        self._liked_keys.discard(key)
+                    self._show_toast("clip", "Removed from Liked", title, -1.0, 0xFFA1A1AA, 1.8)
+                else:
+                    self._show_toast("clip", "Spotify tab not found", "Keep Spotify open", -1.0, 0xFFF59E0B, 2.2)
+                self._render_now()
                 return 0
             elif msg == WM_COMMAND:
                 self._on_command(wp & 0xFFFF)
