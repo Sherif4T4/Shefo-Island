@@ -429,7 +429,10 @@ class IslandApp:
         now = time.monotonic()
         has_toast = bool(self.toast.kind and now < self.toast_until)
         has_peek = bool(self.media.has_media and now < self.peek_until)
-        has_compact = bool((self.media.has_media and self.media.is_playing) or self.timer.running)
+        media_playing = bool(self.media.has_media and self.media.is_playing)
+        # Show compact media/lyrics continuously ONLY when lyrics_pinned is ON, or when the idle loop is on slide 3!
+        show_media_compact = media_playing and (self.cfg.lyrics_pinned or self.idle_slide == 3)
+        has_compact = bool(show_media_compact or self.timer.running)
 
         self._sync_click_out_watcher()
         is_vert = (self.cfg.orientation == "vertical")
@@ -498,6 +501,7 @@ class IslandApp:
             mode=self.mode,
             tab=self.tab,
             pinned=self.pinned,
+            lyrics_pinned=self.cfg.lyrics_pinned,
             apps_edit=self.apps_edit,
             idle_slide=self.idle_slide,
             anim_time=self.anim_time,
@@ -682,8 +686,9 @@ class IslandApp:
                     self.timer.on_break = False
                     self._show_toast("timer_done", "Timer Finished!", "00:00", -1.0, 0xFFFF9F0A, 4.5)
 
-        # 6. Auto-cycle idle slides every 5 seconds (Clock -> Wi-Fi Activity -> CPU/RAM)
-        if self.mode == "idle":
+        # 6. Auto-cycle slides every 5s (Clock -> Wi-Fi -> CPU/RAM -> Media/Lyrics if playing & unpinned!)
+        can_cycle = (self.mode == "idle") or (self.mode == "compact" and not self.cfg.lyrics_pinned and not self.timer.running)
+        if can_cycle:
             self.slide_sec += 1
             if self.slide_sec >= 5:
                 self.slide_sec = 0
@@ -692,6 +697,8 @@ class IslandApp:
                     slides.append(1)
                 if self.cfg.show_stats_slide:
                     slides.append(2)
+                if self.media.has_media and self.media.is_playing:
+                    slides.append(3)
                 idx = (slides.index(self.idle_slide) + 1) % len(slides) if self.idle_slide in slides else 0
                 self.idle_slide = slides[idx]
                 self._compute_targets()
@@ -782,6 +789,15 @@ class IslandApp:
         dx, dy = px / self.dpi_scale, py / self.dpi_scale
         hit = self.ui.hit_test(dx, dy)
         if not hit:
+            return
+
+        # Clicking the Pin icon on the collapsed notch toggles lyrics_pinned directly without expanding!
+        if not self.expanded and hit.hit_id == "lyrics_pin":
+            self.cfg.lyrics_pinned = not self.cfg.lyrics_pinned
+            save_config(self.cfg)
+            self.hover_expand_at = 0.0
+            self._compute_targets()
+            self._start_anim()
             return
 
         if not self.expanded or hit.hit_id == "pill_body":
