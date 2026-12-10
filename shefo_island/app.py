@@ -591,11 +591,12 @@ class IslandApp:
                                  0xFF38BDF8 if num else 0xFF94A3B8, 1.5)
         self._prev_caps, self._prev_num = caps, num
 
-        # Fast 220ms synced lyrics progression while playing!
-        if self.media.has_media and self.media.is_playing and self.cfg.show_lyrics:
+        # Fast 220ms synced lyrics & album artwork arrival refresh!
+        if self.media.has_media:
             prev_line = self.media.lyrics.current_line
+            prev_art = self.media.art_ver
             self.media = self.tel.poll_media()
-            if self.media.lyrics.current_line != prev_line and not self.anim_running:
+            if (self.media.lyrics.current_line != prev_line or self.media.art_ver != prev_art) and not self.anim_running:
                 self._render_now()
 
     def _tick_1s(self) -> None:
