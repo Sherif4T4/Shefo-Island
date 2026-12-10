@@ -21,9 +21,12 @@ class ThemeColors:
 
 THEMES: List[ThemeColors] = [
     ThemeColors("Obsidian", 0xEB0C0F18, 0xF3131826, 0x30FFFFFF, 0xFF38BDF8, 0x3638BDF8, 0x13FFFFFF, 0x1EFFFFFF),
+    ThemeColors("Dark",     0xFA040406, 0xFC08080B, 0x22FFFFFF, 0xFF60A5FA, 0x2E60A5FA, 0x10FFFFFF, 0x18FFFFFF),
     ThemeColors("Midnight", 0xEB091326, 0xF310203E, 0x3480C8FF, 0xFF60A5FA, 0x3660A5FA, 0x14A0D0FF, 0x2080C8FF),
     ThemeColors("Emerald",  0xEB091A16, 0xF30F2821, 0x306EE7B7, 0xFF34D399, 0x3634D399, 0x1380FFC8, 0x1E6EE7B7),
     ThemeColors("Amethyst", 0xEB160E24, 0xF322153A, 0x30C4B5FD, 0xFFA78BFA, 0x36A78BFA, 0x13D0B8FF, 0x1EC4B5FD),
+    ThemeColors("Crimson",  0xEE180A0E, 0xF4260F16, 0x2EFDA4AF, 0xFFFB7185, 0x34FB7185, 0x13FFA0B0, 0x1EFDA4AF),
+    ThemeColors("Sunset",   0xEE1A120A, 0xF4281B0E, 0x2EFCD34D, 0xFFF59E0B, 0x34F59E0B, 0x13FFD080, 0x1EFCD34D),
     ThemeColors("Carbon",   0xF509090B, 0xF8121216, 0x26FFFFFF, 0xFFE4E4E7, 0x2BFFFFFF, 0x11FFFFFF, 0x18FFFFFF),
 ]
 
@@ -58,12 +61,25 @@ POSITIONS = (
     ("bottom_right",  "Bot Right"),
 )
 
+VERTICAL_POSITIONS = (
+    ("left_top",      "Left Top"),
+    ("left_center",   "Left Mid"),
+    ("left_bottom",   "Left Bot"),
+    ("right_top",     "Right Top"),
+    ("right_center",  "Right Mid"),
+    ("right_bottom",  "Right Bot"),
+)
+
 
 @dataclass
 class AppConfig:
     theme_index: int = 0
     position: str = "top_center"
-    weather_city: str = ""  # empty = Auto (IP geolocation)
+    style: str = "pill"             # "pill" | "notch"
+    orientation: str = "horizontal" # "horizontal" | "vertical"
+    weather_city: str = ""          # empty = Auto (IP geolocation)
+    show_lyrics: bool = True        # Spotify / Media live synced lyrics plugin
+    smart_app_offset: bool = True   # Shift into browser address bar & VS Code bar
     launch_at_startup: bool = True
     hide_in_fullscreen: bool = True
     show_wifi_slide: bool = True
@@ -183,17 +199,23 @@ def load_config() -> AppConfig:
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             cfg.theme_index = int(raw.get("theme_index", 0))
+            ori = str(raw.get("orientation", "horizontal"))
+            cfg.orientation = ori if ori in ("horizontal", "vertical") else "horizontal"
+            sty = str(raw.get("style", "notch" if raw.get("dock_to_top", False) else "pill"))
+            cfg.style = sty if sty in ("pill", "notch") else "pill"
             pos = str(raw.get("position", "top_center"))
-            valid_pos = {p[0] for p in POSITIONS}
-            cfg.position = pos if pos in valid_pos else "top_center"
+            valid_pos = {p[0] for p in POSITIONS} | {p[0] for p in VERTICAL_POSITIONS}
+            cfg.position = pos if pos in valid_pos else ("left_center" if cfg.orientation == "vertical" else "top_center")
             cfg.weather_city = str(raw.get("weather_city", "")).strip()
+            cfg.show_lyrics = bool(raw.get("show_lyrics", True))
+            cfg.smart_app_offset = bool(raw.get("smart_app_offset", True))
             cfg.hide_in_fullscreen = bool(raw.get("hide_in_fullscreen", True))
             cfg.show_wifi_slide = bool(raw.get("show_wifi_slide", True))
             cfg.show_stats_slide = bool(raw.get("show_stats_slide", True))
             cfg.show_weather = bool(raw.get("show_weather", True))
             cfg.net_toasts = bool(raw.get("net_toasts", True))
             cfg.hud_toasts = bool(raw.get("hud_toasts", True))
-            cfg.dock_to_top = bool(raw.get("dock_to_top", False))
+            cfg.dock_to_top = (cfg.style == "notch")
             cfg.offset_x = int(raw.get("offset_x", 0))
             cfg.offset_y = int(raw.get("offset_y", 0))
 
@@ -220,7 +242,11 @@ def save_config(cfg: AppConfig) -> None:
     data = {
         "theme_index": cfg.theme_index,
         "position": cfg.position,
+        "style": cfg.style,
+        "orientation": cfg.orientation,
         "weather_city": cfg.weather_city,
+        "show_lyrics": cfg.show_lyrics,
+        "smart_app_offset": cfg.smart_app_offset,
         "hide_in_fullscreen": cfg.hide_in_fullscreen,
         "show_wifi_slide": cfg.show_wifi_slide,
         "show_stats_slide": cfg.show_stats_slide,

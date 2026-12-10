@@ -7,7 +7,7 @@ import time
 from typing import List, Optional
 
 from .config import (
-    AppConfig, POSITIONS, QuickApp, ShelfItem, get_icon_path, get_theme,
+    AppConfig, POSITIONS, VERTICAL_POSITIONS, QuickApp, ShelfItem, get_icon_path, get_theme,
     load_config, save_config, set_startup_enabled,
 )
 from .renderer import RenderState, SpringVal, TimerState, ToastState, UiRenderer
@@ -231,9 +231,11 @@ class IslandApp:
         self._weather_sec = 0
 
         # Springs
-        self.sp_w = SpringVal(266.0)
-        self.sp_h = SpringVal(34.0)
-        self.sp_r = SpringVal(17.0)
+        self.sp_w = SpringVal(48.0 if self.cfg.orientation == "vertical" else 266.0)
+        self.sp_h = SpringVal(216.0 if self.cfg.orientation == "vertical" else 34.0)
+        self.sp_r = SpringVal(22.0 if self.cfg.orientation == "vertical" else 17.0)
+        self.sp_morph = SpringVal(0.0)
+        self.sp_app_y = SpringVal(0.0)
         self.anim_running = False
         self.last_anim_t = time.monotonic()
         self.anim_time = 0.0
@@ -350,18 +352,28 @@ class IslandApp:
         w = int(math.ceil(UiRenderer.CANVAS_W * self.dpi_scale))
         h = int(math.ceil(UiRenderer.CANVAS_H * self.dpi_scale))
         mon_w = mi.rcMonitor.right - mi.rcMonitor.left
+        mon_h = mi.rcWork.bottom - mi.rcWork.top
         pos = self.cfg.position or "top_center"
 
-        if pos.endswith("_left"):
-            base_x = mi.rcWork.left
-        elif pos.endswith("_right"):
-            base_x = mi.rcWork.right - w
+        if self.cfg.orientation == "vertical":
+            base_x = (mi.rcMonitor.right - w) if pos.startswith("right_") else mi.rcMonitor.left
+            if pos.endswith("_top"):
+                base_y = mi.rcWork.top
+            elif pos.endswith("_bottom"):
+                base_y = mi.rcWork.bottom - h
+            else:
+                base_y = mi.rcWork.top + (mon_h - h) // 2
         else:
-            base_x = mi.rcMonitor.left + (mon_w - w) // 2
+            if pos.endswith("_left"):
+                base_x = mi.rcWork.left
+            elif pos.endswith("_right"):
+                base_x = mi.rcWork.right - w
+            else:
+                base_x = mi.rcMonitor.left + (mon_w - w) // 2
+            base_y = (mi.rcWork.bottom - h) if pos.startswith("bottom_") else mi.rcMonitor.top
 
         off_px = round(self.cfg.offset_x * self.dpi_scale)
         off_py = round(self.cfg.offset_y * self.dpi_scale)
-        base_y = (mi.rcWork.bottom - h) if pos.startswith("bottom_") else mi.rcMonitor.top
 
         min_x = mi.rcMonitor.left - int(18.0 * self.dpi_scale)
         max_x = mi.rcMonitor.right - w + int(18.0 * self.dpi_scale)
@@ -395,7 +407,7 @@ class IslandApp:
             user32.GetCursorPos(ctypes.byref(pt))
             px, py, pw, ph = self.ui.get_last_pill()
             left = self.win_x + px * self.dpi_scale
-            top = self.win_y + py * self.dpi_scale
+            top = self.win_y + round(self.sp_app_y.cur * self.dpi_scale) + py * self.dpi_scale
             right = left + pw * self.dpi_scale
             bottom = top + ph * self.dpi_scale
             if not (left <= pt.x <= right and top <= pt.y <= bottom):
@@ -415,29 +427,43 @@ class IslandApp:
         has_compact = bool((self.media.has_media and self.media.is_playing) or self.timer.running)
 
         self._sync_click_out_watcher()
+        is_vert = (self.cfg.orientation == "vertical")
         if self.expanded or self.pinned:
             self.mode = "expanded"
             self.sp_w.target, self.sp_h.target, self.sp_r.target = 584.0, 256.0, 28.0
+            self.sp_morph.target = 1.0
         elif has_toast:
             self.mode = "toast"
             self.sp_w.target, self.sp_h.target, self.sp_r.target = 356.0, 38.0, 19.0
+            self.sp_morph.target = 0.0
         elif has_peek:
             self.mode = "peek"
             self.sp_w.target, self.sp_h.target, self.sp_r.target = 416.0, 82.0, 26.0
+            self.sp_morph.target = 0.0
         elif has_compact:
             self.mode = "compact"
-            self.sp_w.target, self.sp_h.target, self.sp_r.target = 326.0, 34.0, 17.0
+            if is_vert:
+                self.sp_w.target, self.sp_h.target, self.sp_r.target = 48.0, 128.0, 22.0
+            else:
+                has_lyr = bool(self.cfg.show_lyrics and self.media.has_media and self.media.lyrics.found and self.media.lyrics.current_line)
+                self.sp_w.target = 376.0 if has_lyr else 326.0
+                self.sp_h.target, self.sp_r.target = 34.0, 17.0
+            self.sp_morph.target = 0.0
         else:
             self.mode = "idle"
-            self.sp_w.target = 292.0 if self.idle_slide == 1 else 266.0
-            self.sp_h.target = 34.0
-            self.sp_r.target = 17.0
+            if is_vert:
+                self.sp_w.target, self.sp_h.target, self.sp_r.target = 48.0, 216.0, 22.0
+            else:
+                self.sp_w.target = 292.0 if self.idle_slide == 1 else 266.0
+                self.sp_h.target = 34.0
+                self.sp_r.target = 17.0
+            self.sp_morph.target = 0.0
 
     def _start_anim(self) -> None:
         if not self.anim_running and self.hwnd:
             self.anim_running = True
             self.last_anim_t = time.monotonic()
-            user32.SetTimer(self.hwnd, TIMER_ANIM, 16, None)
+            user32.SetTimer(self.hwnd, TIMER_ANIM, 12, None)
 
     def _stop_anim(self) -> None:
         if self.anim_running and self.hwnd:
@@ -470,8 +496,11 @@ class IslandApp:
             pill_h=self.sp_h.cur,
             pill_r=self.sp_r.cur,
             pill_top=6.0,
-            dock_to_top=self.cfg.dock_to_top,
+            dock_to_top=(self.cfg.style == "notch"),
             position=self.cfg.position,
+            style=self.cfg.style,
+            orientation=self.cfg.orientation,
+            morph_t=max(0.0, min(1.0, self.sp_morph.cur)),
             hover_id=self.hover_id,
             hover_index=self.hover_index,
             cfg=self.cfg,
@@ -484,7 +513,7 @@ class IslandApp:
             volume_pct=vol,
             muted=muted,
         )
-        self.ui.render_and_present(self.hwnd, self.win_x, self.win_y, st)
+        self.ui.render_and_present(self.hwnd, self.win_x, self.win_y + round(self.sp_app_y.cur * self.dpi_scale), st)
 
     def _tick_anim(self) -> None:
         now = time.monotonic()
@@ -512,15 +541,21 @@ class IslandApp:
             self.media.audio_peak = self.tel.get_audio_peak()
 
         self._compute_targets()
-        mw = self.sp_w.step(dt)
-        mh = self.sp_h.step(dt)
-        mr = self.sp_r.step(dt)
+        # Silky critically-damped springs (slightly gentler on close for butter-smooth morph)
+        opening = (self.sp_morph.target > 0.5)
+        stiff = 215.0 if opening else 245.0
+        damp = 24.5 if opening else 28.5
+        mw = self.sp_w.step(dt, stiff, damp)
+        mh = self.sp_h.step(dt, stiff, damp)
+        mr = self.sp_r.step(dt, stiff, damp)
+        mm = self.sp_morph.step(dt, 230.0, 26.0)
+        my = self.sp_app_y.step(dt, 220.0, 26.0)
 
         pending = (self.hover_expand_at > 0 or self.hover_collapse_at > 0 or
                    bool(self.toast.kind) or now < self.peek_until)
 
         self._render_now()
-        if not (mw or mh or mr or eq_active or pending):
+        if not (mw or mh or mr or mm or my or eq_active or pending):
             self._stop_anim()
 
     def _tick_fast_250(self) -> None:
@@ -548,11 +583,19 @@ class IslandApp:
         self._prev_caps, self._prev_num = caps, num
 
     def _tick_1s(self) -> None:
-        # 1. Fullscreen hide
+        # 1. Fullscreen hide + Browser address bar / VS Code smart offset
         fs = bool(self.cfg.hide_in_fullscreen and not self.expanded and TelemetryManager.is_foreground_fullscreen(self.hwnd))
         if fs != self.fs_hidden:
             self.fs_hidden = fs
             self._render_now()
+
+        want_y = 0.0
+        if (self.cfg.smart_app_offset and self.cfg.orientation == "horizontal" and
+                self.cfg.position.startswith("top_") and self.cfg.offset_y == 0):
+            want_y = TelemetryManager.get_foreground_app_offset_dip(self.hwnd)
+        if abs(want_y - self.sp_app_y.target) > 0.5:
+            self.sp_app_y.target = want_y
+            self._start_anim()
 
         # 2. Poll CPU, RAM, Battery, Privacy, LIVE Wi-Fi Activity, and Media!
         self.tel.poll_fast(self.sys)
@@ -795,12 +838,30 @@ class IslandApp:
         elif hid == "theme":
             self.cfg.theme_index = idx
             save_config(self.cfg)
-        elif hid == "position" and 0 <= idx < len(POSITIONS):
-            self.cfg.position = POSITIONS[idx][0]
-            self.cfg.offset_x = 0
-            self.cfg.offset_y = 0
+        elif hid == "style":
+            self.cfg.style = "notch" if idx == 1 else "pill"
+            self.cfg.dock_to_top = (self.cfg.style == "notch")
             save_config(self.cfg)
             self._update_window_pos()
+        elif hid == "orientation":
+            new_ori = "vertical" if idx == 1 else "horizontal"
+            if new_ori != self.cfg.orientation:
+                self.cfg.orientation = new_ori
+                self.cfg.position = "left_center" if new_ori == "vertical" else "top_center"
+                self.cfg.offset_x = 0
+                self.cfg.offset_y = 0
+                save_config(self.cfg)
+                self._update_window_pos()
+                self._compute_targets()
+                self._start_anim()
+        elif hid == "position":
+            pos_list = VERTICAL_POSITIONS if self.cfg.orientation == "vertical" else POSITIONS
+            if 0 <= idx < len(pos_list):
+                self.cfg.position = pos_list[idx][0]
+                self.cfg.offset_x = 0
+                self.cfg.offset_y = 0
+                save_config(self.cfg)
+                self._update_window_pos()
         elif hid == "set_city":
             self._open_set_city_dialog()
         elif hid == "auto_city":
@@ -813,17 +874,20 @@ class IslandApp:
                 self.cfg.launch_at_startup = not self.cfg.launch_at_startup
                 set_startup_enabled(self.cfg.launch_at_startup)
             elif idx == 1:
-                self.cfg.hide_in_fullscreen = not self.cfg.hide_in_fullscreen
+                self.cfg.show_lyrics = not self.cfg.show_lyrics
             elif idx == 2:
-                self.cfg.show_wifi_slide = not self.cfg.show_wifi_slide
+                self.cfg.smart_app_offset = not self.cfg.smart_app_offset
+                if not self.cfg.smart_app_offset:
+                    self.sp_app_y.target = 0.0
+                    self._start_anim()
             elif idx == 3:
-                self.cfg.show_stats_slide = not self.cfg.show_stats_slide
+                self.cfg.hide_in_fullscreen = not self.cfg.hide_in_fullscreen
             elif idx == 4:
+                self.cfg.show_wifi_slide = not self.cfg.show_wifi_slide
+            elif idx == 5:
                 nxt = not (self.cfg.net_toasts and self.cfg.hud_toasts)
                 self.cfg.net_toasts = nxt
                 self.cfg.hud_toasts = nxt
-            elif idx == 5:
-                self.cfg.dock_to_top = not self.cfg.dock_to_top
             save_config(self.cfg)
 
         self._render_now()
@@ -999,7 +1063,8 @@ class IslandApp:
             user32.AppendMenuW(menu, 0, IDM_EXPAND, "Collapse Shefo Island" if self.expanded else "Expand Shefo Island")
             user32.AppendMenuW(menu, 0, IDM_VISIBLE, "Show Island" if self.user_hidden else "Hide Island")
             pos_menu = user32.CreatePopupMenu()
-            for i, (pkey, plabel) in enumerate(POSITIONS):
+            pos_list = VERTICAL_POSITIONS if self.cfg.orientation == "vertical" else POSITIONS
+            for i, (pkey, plabel) in enumerate(pos_list):
                 user32.AppendMenuW(pos_menu, 0x0008 if self.cfg.position == pkey else 0, IDM_POS_BASE + i, plabel)
             user32.AppendMenuW(menu, 0x0010, pos_menu, "Position")  # MF_POPUP
             user32.AppendMenuW(menu, 0x0800, 0, None)  # MF_SEPARATOR
@@ -1027,7 +1092,8 @@ class IslandApp:
             self._update_window_pos()
             self._render_now()
         elif IDM_POS_BASE <= cmd < IDM_POS_BASE + len(POSITIONS):
-            self.cfg.position = POSITIONS[cmd - IDM_POS_BASE][0]
+            pos_list = VERTICAL_POSITIONS if self.cfg.orientation == "vertical" else POSITIONS
+            self.cfg.position = pos_list[cmd - IDM_POS_BASE][0]
             self.cfg.offset_x = 0
             self.cfg.offset_y = 0
             save_config(self.cfg)
