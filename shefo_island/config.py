@@ -91,6 +91,10 @@ class AppConfig:
     dock_to_top: bool = False
     offset_x: int = 0
     offset_y: int = 0
+    spotify_client_id: str = ""
+    spotify_access_token: str = ""
+    spotify_refresh_token: str = ""
+    spotify_expires_at: float = 0.0
     pinned_apps: List[QuickApp] = field(default_factory=list)
     shelf_items: List[ShelfItem] = field(default_factory=list)
 
@@ -220,6 +224,10 @@ def load_config() -> AppConfig:
             cfg.dock_to_top = (cfg.style == "notch")
             cfg.offset_x = int(raw.get("offset_x", 0))
             cfg.offset_y = int(raw.get("offset_y", 0))
+            cfg.spotify_client_id = str(raw.get("spotify_client_id", "")).strip()
+            cfg.spotify_access_token = str(raw.get("spotify_access_token", ""))
+            cfg.spotify_refresh_token = str(raw.get("spotify_refresh_token", ""))
+            cfg.spotify_expires_at = float(raw.get("spotify_expires_at", 0.0))
 
             for a in raw.get("pinned_apps", []):
                 if a.get("name") and a.get("path"):
@@ -259,6 +267,10 @@ def save_config(cfg: AppConfig) -> None:
         "dock_to_top": cfg.dock_to_top,
         "offset_x": cfg.offset_x,
         "offset_y": cfg.offset_y,
+        "spotify_client_id": cfg.spotify_client_id,
+        "spotify_access_token": cfg.spotify_access_token,
+        "spotify_refresh_token": cfg.spotify_refresh_token,
+        "spotify_expires_at": cfg.spotify_expires_at,
         "pinned_apps": [{"name": a.name, "path": a.path, "args": a.args} for a in cfg.pinned_apps],
         "shelf_paths": [it.full_path for it in cfg.shelf_items],
     }

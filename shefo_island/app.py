@@ -11,6 +11,7 @@ from .config import (
     load_config, save_config, set_startup_enabled,
 )
 from .renderer import RenderState, SpringVal, TimerState, ToastState, UiRenderer
+from .spotify_api import REDIRECT_URI, SpotifyClient
 from .telemetry import MediaState, SystemTelemetry, TelemetryManager, WeatherData
 
 
@@ -183,6 +184,12 @@ class IslandApp:
     def __init__(self) -> None:
         self.cfg: AppConfig = load_config()
         self.tel = TelemetryManager()
+        self.spotify = SpotifyClient(
+            self.cfg.spotify_client_id,
+            self.cfg.spotify_access_token,
+            self.cfg.spotify_refresh_token,
+            self.cfg.spotify_expires_at,
+        )
         self.ui = UiRenderer()
 
         self.hwnd: int = 0
@@ -830,14 +837,25 @@ class IslandApp:
             if self.media.has_media and self.media.title:
                 key = f"{self.media.artist}|{self.media.title}".lower()
                 title_snap = self.media.title
+                artist_snap = self.media.artist
                 self._pending_like_key = key
                 self._pending_like_title = title_snap
 
-                def on_done(res: str):
-                    code = 1 if res == "liked" else (2 if res == "unliked" else 0)
-                    user32.PostMessageW(self.hwnd, WM_APP_LIKE_RESULT, code, 0)
-
-                self.tel.media_like_spotify_async(self.media.app_name, self.media.title, on_result=on_done)
+                if self.spotify.is_connected():
+                    def api_worker():
+                        res = self.spotify.toggle_like_current_track(
+                            title_snap, artist_snap, on_save=self._save_spotify_tokens
+                        )
+                        code = 1 if res == "liked" else (2 if res == "unliked" else 3)
+                        user32.PostMessageW(self.hwnd, WM_APP_LIKE_RESULT, code, 0)
+                    import threading
+                    threading.Thread(target=api_worker, daemon=True).start()
+                else:
+                    # Try Spotify Desktop UIA first; if not found (Brave Web Player), open 1-time Spotify Connect!
+                    def on_done(res: str):
+                        code = 1 if res == "liked" else (2 if res == "unliked" else 4)
+                        user32.PostMessageW(self.hwnd, WM_APP_LIKE_RESULT, code, 0)
+                    self.tel.media_like_spotify_async(self.media.app_name, self.media.title, on_result=on_done)
         elif hid == "settings":
             self.tab = 4 if self.tab == 5 else 5
         elif hid == "media_prev":
@@ -1060,6 +1078,50 @@ class IslandApp:
         self.pinned = was_pinned
         self._render_now()
 
+    def _save_spotify_tokens(self) -> None:
+        self.cfg.spotify_client_id = self.spotify.client_id
+        self.cfg.spotify_access_token = self.spotify.access_token
+        self.cfg.spotify_refresh_token = self.spotify.refresh_token
+        self.cfg.spotify_expires_at = self.spotify.expires_at
+        save_config(self.cfg)
+
+    def _open_connect_spotify_dialog(self) -> None:
+        was_pinned = self.pinned
+        self.pinned = True
+        self._sync_click_out_watcher()
+        try:
+            import tkinter as tk
+            from tkinter import simpledialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            cid = simpledialog.askstring(
+                "Connect Spotify to Shefo Island",
+                "To save songs to Spotify Liked Songs from Brave/Chrome:\n"
+                "1. Create a free app at developer.spotify.com/dashboard\n"
+                f"2. Add Redirect URI: {REDIRECT_URI}\n"
+                "3. Paste your Spotify Client ID below:",
+                initialvalue=self.cfg.spotify_client_id,
+                parent=root,
+            )
+            root.destroy()
+            if cid and cid.strip():
+                self._show_toast("clip", "Connecting Spotify…", "Approve in browser", -1.0, 0xFF1DB954, 4.0)
+
+                def on_auth(ok: bool):
+                    if ok:
+                        self._save_spotify_tokens()
+                    user32.PostMessageW(self.hwnd, WM_APP_LIKE_RESULT, 5 if ok else 3, 0)
+
+                self.spotify.start_pkce_auth_async(cid.strip(), on_done=on_auth)
+        except Exception:
+            pass
+        finally:
+            self.pinned = was_pinned
+            self._sync_click_out_watcher()
+            self._render_now()
+
     def _open_set_city_dialog(self) -> None:
         was_pinned = self.pinned
         self.pinned = True
@@ -1231,8 +1293,13 @@ class IslandApp:
                     if key:
                         self._liked_keys.discard(key)
                     self._show_toast("clip", "Removed from Liked", title, -1.0, 0xFFA1A1AA, 1.8)
+                elif wp == 4:
+                    # Not connected to Spotify Web API yet & Spotify Desktop not found -> prompt 1-time Connect!
+                    self._open_connect_spotify_dialog()
+                elif wp == 5:
+                    self._show_toast("clip", "Spotify Connected!", "Click heart to like", -1.0, 0xFF1DB954, 2.5)
                 else:
-                    self._show_toast("clip", "Spotify tab not found", "Keep Spotify open", -1.0, 0xFFF59E0B, 2.2)
+                    self._show_toast("clip", "Spotify Like failed", "Reconnect in tray", -1.0, 0xFFF59E0B, 2.2)
                 self._render_now()
                 return 0
             elif msg == WM_COMMAND:
