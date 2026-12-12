@@ -80,7 +80,8 @@ class AppConfig:
     weather_city: str = ""          # empty = Auto (IP geolocation)
     show_lyrics: bool = True        # Spotify / Media live synced lyrics plugin
     lyrics_pinned: bool = False     # Pin lyrics/media in collapsed notch instead of cycling loop
-    smart_app_offset: bool = True   # Shift into browser address bar & VS Code bar
+    smart_app_offset: bool = True   # Shift into browser address bar
+    vscode_mode: str = "thin"       # "thin" (thin line) | "hide" (disappear) | "normal"
     launch_at_startup: bool = True
     hide_in_fullscreen: bool = True
     show_wifi_slide: bool = True
@@ -215,6 +216,8 @@ def load_config() -> AppConfig:
             cfg.show_lyrics = bool(raw.get("show_lyrics", True))
             cfg.lyrics_pinned = bool(raw.get("lyrics_pinned", False))
             cfg.smart_app_offset = bool(raw.get("smart_app_offset", True))
+            vsm = str(raw.get("vscode_mode", "thin"))
+            cfg.vscode_mode = vsm if vsm in ("thin", "hide", "normal") else "thin"
             cfg.hide_in_fullscreen = bool(raw.get("hide_in_fullscreen", True))
             cfg.show_wifi_slide = bool(raw.get("show_wifi_slide", True))
             cfg.show_stats_slide = bool(raw.get("show_stats_slide", True))
@@ -258,6 +261,7 @@ def save_config(cfg: AppConfig) -> None:
         "show_lyrics": cfg.show_lyrics,
         "lyrics_pinned": cfg.lyrics_pinned,
         "smart_app_offset": cfg.smart_app_offset,
+        "vscode_mode": cfg.vscode_mode,
         "hide_in_fullscreen": cfg.hide_in_fullscreen,
         "show_wifi_slide": cfg.show_wifi_slide,
         "show_stats_slide": cfg.show_stats_slide,

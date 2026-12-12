@@ -551,11 +551,16 @@ class UiRenderer:
             self._fill_rrect(g, x + 2.0, y + 2.0, fw, h - 4.0, 1.2, fc)
 
     def _draw_gear_icon(self, g, cx: float, cy: float, r: float, color: int) -> None:
-        self._stroke_circle(g, cx, cy, r * 0.58, color, 1.7)
-        for i in range(6):
-            a = i * math.pi / 3.0
-            self._line(g, cx + math.cos(a) * r * 0.64, cy + math.sin(a) * r * 0.64,
-                       cx + math.cos(a) * r * 1.02, cy + math.sin(a) * r * 1.02, color, 1.9)
+        # Crisp 3-slider Settings/Preferences icon (instantly recognizable, never looks like a sun!)
+        hw = r * 1.15
+        rows = (
+            (cy - r * 0.68, cx - hw * 0.30),
+            (cy,            cx + hw * 0.34),
+            (cy + r * 0.68, cx - hw * 0.16),
+        )
+        for ry, kx in rows:
+            self._line(g, cx - hw, ry, cx + hw, ry, _with_alpha(color, 0.72), 1.45)
+            self._fill_circle(g, kx, ry, 2.05, color)
 
     def _draw_pin_icon(self, g, cx: float, cy: float, r: float, pinned: bool, color: int) -> None:
         if pinned:
@@ -1518,15 +1523,16 @@ class UiRenderer:
             self._text(g, plabel, px, py_pos, pw_pos, 23.0, "smallb",
                        th.accent if sel else 0xE6FFFFFF, "center")
 
-        # Rows 4..6: 6 Essential Toggles (including Lyrics & Smart Browser/VS Code offset!)
+        # Rows 4..6: 5 Toggles + VS Code Mode selector (Thin Line / Hide / Normal)
         toggles = (
             ("Launch at Startup", st.cfg.launch_at_startup),
             ("Spotify / Media Lyrics", st.cfg.show_lyrics),
-            ("Browser & VS Code Bar", st.cfg.smart_app_offset),
+            ("Browser Address Bar", st.cfg.smart_app_offset),
             ("Hide in Fullscreen Apps", st.cfg.hide_in_fullscreen),
-            ("Wi-Fi Activity Idle Slide", st.cfg.show_wifi_slide),
+            ("VS Code Mode", None),
             ("Wi-Fi & Hardware HUDs", st.cfg.net_toasts and st.cfg.hud_toasts),
         )
+        vs_labels = {"thin": "Thin Line", "hide": "Hide", "normal": "Normal"}
         col_w = (w - 12.0) * 0.5
         ry0 = y + 89.0
         for i, (lbl, val) in enumerate(toggles):
@@ -1535,18 +1541,28 @@ class UiRenderer:
             self._add_hit(rx, ry, col_w, 24.0, "toggle", i)
             hov = (st.hover_id == "toggle" and st.hover_index == i)
             self._fill_rrect(g, rx, ry, col_w, 24.0, 8.0, 0x1CFFFFFF if hov else 0x0EFFFFFF)
-            self._text(g, lbl, rx + 10.0, ry, col_w - 46.0, 24.0, "small", 0xEAFFFFFF, "left")
 
-            sw_x, sw_cy = rx + col_w - 36.0, ry + 12.0
-            is_mono_accent = th.name in ("Dark", "Carbon")
-            track_on = 0xFF30D158 if th.name == "Dark" else th.accent
-            track_off = 0x24FFFFFF if is_mono_accent else 0x2EFFFFFF
-            self._fill_rrect(g, sw_x, sw_cy - 7.5, 30.0, 15.0, 7.5, track_on if val else track_off)
-            if not val:
-                self._stroke_rrect(g, sw_x, sw_cy - 7.5, 30.0, 15.0, 7.5, 0x34FFFFFF, 1.0)
-            kx = (sw_x + 22.0) if val else (sw_x + 8.0)
-            knob_col = 0xFF09090B if (val and th.name == "Carbon") else 0xFFFFFFFF
-            self._fill_circle(g, kx, sw_cy, 5.5, knob_col)
+            if val is None:
+                # VS Code 3-mode pill badge (Thin Line / Hide / Normal)
+                self._text(g, lbl, rx + 10.0, ry, col_w - 84.0, 24.0, "small", 0xEAFFFFFF, "left")
+                cur_vs = vs_labels.get(st.cfg.vscode_mode, "Thin Line")
+                badge_col = (0xFF30D158 if th.name == "Dark" else th.accent) if st.cfg.vscode_mode != "normal" else 0xB8EBEBF5
+                bx = rx + col_w - 72.0
+                self._fill_rrect(g, bx, ry + 3.0, 66.0, 18.0, 6.5, _with_alpha(badge_col, 0.22))
+                self._stroke_rrect(g, bx, ry + 3.0, 66.0, 18.0, 6.5, _with_alpha(badge_col, 0.55), 0.9)
+                self._text(g, cur_vs, bx, ry + 3.0, 66.0, 18.0, "tiny", badge_col, "center")
+            else:
+                self._text(g, lbl, rx + 10.0, ry, col_w - 46.0, 24.0, "small", 0xEAFFFFFF, "left")
+                sw_x, sw_cy = rx + col_w - 36.0, ry + 12.0
+                is_mono_accent = th.name in ("Dark", "Carbon")
+                track_on = 0xFF30D158 if th.name == "Dark" else th.accent
+                track_off = 0x24FFFFFF if is_mono_accent else 0x2EFFFFFF
+                self._fill_rrect(g, sw_x, sw_cy - 7.5, 30.0, 15.0, 7.5, track_on if val else track_off)
+                if not val:
+                    self._stroke_rrect(g, sw_x, sw_cy - 7.5, 30.0, 15.0, 7.5, 0x34FFFFFF, 1.0)
+                kx = (sw_x + 22.0) if val else (sw_x + 8.0)
+                knob_col = 0xFF09090B if (val and th.name == "Carbon") else 0xFFFFFFFF
+                self._fill_circle(g, kx, sw_cy, 5.5, knob_col)
 
     # ---------- Master Render & Present ----------
     def render_and_present(self, hwnd: int, win_x: int, win_y: int, st: RenderState) -> bool:
@@ -1599,24 +1615,33 @@ class UiRenderer:
             # Clip contents cleanly to pill/notch capsule with smooth morph gating
             cp = self._make_rrect_path(px, py, pw, ph, pr, flat_edge)
             gdiplus.GdipSetClipPath(g, cp, 0)
-            if st.mode == "expanded":
-                # Wait until capsule is >52% open before drawing expanded content (zero squished text!)
-                if st.morph_t >= 0.52 and pw >= 420.0 and ph >= 150.0:
-                    self._draw_expanded(g, st, px, py, pw, ph)
-            elif is_vert and st.mode in ("idle", "compact") and pw <= 90.0:
-                self._draw_vertical_collapsed(g, st, px, py, pw, ph)
-            elif st.mode == "idle" and ph <= 64.0:
-                self._draw_idle(g, st, px, py, pw, ph)
-            elif st.mode == "compact" and ph <= 64.0:
-                self._draw_compact(g, st, px, py, pw, ph)
-            elif st.mode == "toast":
-                self._draw_toast(g, st, px, py, pw, ph)
-            elif st.mode == "peek":
-                self._draw_peek(g, st, px, py, pw, ph)
-            gdiplus.GdipResetClip(g)
-            gdiplus.GdipDeletePath(cp)
-
-            self._add_hit(px, py, pw, ph, "pill_body")
+            if st.mode == "thin":
+                # Ultra-sleek thin handle line in VS Code (hover or click to expand!)
+                th = get_theme(st.cfg.theme_index if st.cfg else 0)
+                line_col = 0xCCFFFFFF if th.name in ("Dark", "Carbon") else _with_alpha(th.accent, 0.85)
+                self._fill_rrect(g, px, py, pw, ph, ph * 0.5, 0xCC0A0C12)
+                self._fill_rrect(g, px + 14.0, py + 1.5, max(12.0, pw - 28.0), max(2.0, ph - 3.0), (ph - 3.0) * 0.5, line_col)
+                gdiplus.GdipResetClip(g)
+                gdiplus.GdipDeletePath(cp)
+                self._add_hit(px - 8.0, max(0.0, py - 4.0), pw + 16.0, ph + 14.0, "pill_body")
+            else:
+                if st.mode == "expanded":
+                    # Wait until capsule is >52% open before drawing expanded content (zero squished text!)
+                    if st.morph_t >= 0.52 and pw >= 420.0 and ph >= 150.0:
+                        self._draw_expanded(g, st, px, py, pw, ph)
+                elif is_vert and st.mode in ("idle", "compact") and pw <= 90.0:
+                    self._draw_vertical_collapsed(g, st, px, py, pw, ph)
+                elif st.mode == "idle" and ph <= 64.0:
+                    self._draw_idle(g, st, px, py, pw, ph)
+                elif st.mode == "compact" and ph <= 64.0:
+                    self._draw_compact(g, st, px, py, pw, ph)
+                elif st.mode == "toast":
+                    self._draw_toast(g, st, px, py, pw, ph)
+                elif st.mode == "peek":
+                    self._draw_peek(g, st, px, py, pw, ph)
+                gdiplus.GdipResetClip(g)
+                gdiplus.GdipDeletePath(cp)
+                self._add_hit(px, py, pw, ph, "pill_body")
         finally:
             gdiplus.GdipDeleteGraphics(g)
 

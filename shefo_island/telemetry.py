@@ -1261,27 +1261,34 @@ class TelemetryManager:
                 wr.right >= mi.rcMonitor.right and wr.bottom >= mi.rcMonitor.bottom)
 
     @staticmethod
-    def get_foreground_app_offset_dip(self_hwnd: int) -> float:
+    def _get_foreground_exe(self_hwnd: int) -> str:
         fg = user32.GetForegroundWindow()
         if not fg or fg == self_hwnd:
-            return 0.0
+            return ""
         pid = ctypes.c_uint32(0)
         user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
         if not pid.value:
-            return 0.0
+            return ""
         hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not hproc:
-            return 0.0
+            return ""
         try:
             pbuf = ctypes.create_unicode_buffer(260)
             psz = ctypes.c_uint32(260)
             if not kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psz)):
-                return 0.0
-            exe = os.path.basename(pbuf.value).lower()
-            if exe in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe"):
-                return 42.0  # Lives neatly inside the browser address bar!
-            if exe in ("code.exe", "code - insiders.exe", "cursor.exe"):
-                return 36.0  # Lives neatly below VS Code title/command bar!
-            return 0.0
+                return ""
+            return os.path.basename(pbuf.value).lower()
         finally:
             kernel32.CloseHandle(hproc)
+
+    @staticmethod
+    def is_foreground_vscode(self_hwnd: int) -> bool:
+        exe = TelemetryManager._get_foreground_exe(self_hwnd)
+        return exe in ("code.exe", "code - insiders.exe", "cursor.exe", "windsurf.exe")
+
+    @staticmethod
+    def get_foreground_app_offset_dip(self_hwnd: int) -> float:
+        exe = TelemetryManager._get_foreground_exe(self_hwnd)
+        if exe in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe"):
+            return 42.0  # Lives neatly inside the browser address bar!
+        return 0.0
