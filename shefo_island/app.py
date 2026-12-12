@@ -210,6 +210,7 @@ class IslandApp:
         self.tab = 0
         self.user_hidden = False
         self.fs_hidden = False
+        self.vscode_active = False
         self.expanded = False
         self.pinned = False
         self.hovering = False
@@ -448,6 +449,13 @@ class IslandApp:
             self.mode = "expanded"
             self.sp_w.target, self.sp_h.target, self.sp_r.target = 584.0, 256.0, 28.0
             self.sp_morph.target = 1.0
+        elif self.vscode_active and self.cfg.vscode_mode == "thin" and not has_toast:
+            self.mode = "thin"
+            if is_vert:
+                self.sp_w.target, self.sp_h.target, self.sp_r.target = 6.0, 108.0, 3.0
+            else:
+                self.sp_w.target, self.sp_h.target, self.sp_r.target = 116.0, 6.0, 3.0
+            self.sp_morph.target = 0.0
         elif has_toast:
             self.mode = "toast"
             self.sp_w.target, self.sp_h.target, self.sp_r.target = 356.0, 38.0, 19.0
@@ -497,7 +505,8 @@ class IslandApp:
         self._start_anim()
 
     def _render_now(self) -> None:
-        if self.user_hidden or self.fs_hidden:
+        vs_hide = bool(self.vscode_active and self.cfg.vscode_mode == "hide" and not self.expanded and not self.pinned)
+        if self.user_hidden or self.fs_hidden or vs_hide:
             if user32.IsWindowVisible(self.hwnd):
                 user32.ShowWindow(self.hwnd, 0)  # SW_HIDE
             return
@@ -619,15 +628,18 @@ class IslandApp:
                     self._render_now()
 
     def _tick_1s(self) -> None:
-        # 1. Fullscreen hide + Browser address bar / VS Code smart offset
+        # 1. Fullscreen hide + VS Code mode (Thin Line / Hide / Normal) + Browser address bar offset
         fs = bool(self.cfg.hide_in_fullscreen and not self.expanded and TelemetryManager.is_foreground_fullscreen(self.hwnd))
-        if fs != self.fs_hidden:
+        vs_now = TelemetryManager.is_foreground_vscode(self.hwnd)
+        if fs != self.fs_hidden or vs_now != self.vscode_active:
             self.fs_hidden = fs
-            self._render_now()
+            self.vscode_active = vs_now
+            self._compute_targets()
+            self._start_anim()
 
         want_y = 0.0
         if (self.cfg.smart_app_offset and self.cfg.orientation == "horizontal" and
-                self.cfg.position.startswith("top_") and self.cfg.offset_y == 0):
+                self.cfg.position.startswith("top_") and self.cfg.offset_y == 0 and not self.vscode_active):
             want_y = TelemetryManager.get_foreground_app_offset_dip(self.hwnd)
         if abs(want_y - self.sp_app_y.target) > 0.5:
             self.sp_app_y.target = want_y
@@ -986,7 +998,11 @@ class IslandApp:
             elif idx == 3:
                 self.cfg.hide_in_fullscreen = not self.cfg.hide_in_fullscreen
             elif idx == 4:
-                self.cfg.show_wifi_slide = not self.cfg.show_wifi_slide
+                order = ("thin", "hide", "normal")
+                cur = self.cfg.vscode_mode if self.cfg.vscode_mode in order else "thin"
+                self.cfg.vscode_mode = order[(order.index(cur) + 1) % len(order)]
+                self._compute_targets()
+                self._start_anim()
             elif idx == 5:
                 nxt = not (self.cfg.net_toasts and self.cfg.hud_toasts)
                 self.cfg.net_toasts = nxt
