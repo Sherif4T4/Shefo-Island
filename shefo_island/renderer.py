@@ -662,8 +662,13 @@ class UiRenderer:
         gdiplus.GdipResetClip(g)
         gdiplus.GdipDeletePath(clip_path)
 
-        # Crisp 1px glass inner border
-        self._stroke_rrect(g, x + 0.5, y + 0.5, w - 1.0, h - 1.0, max(1.0, r - 0.5), th.border, 1.0, flat)
+        # Crisp 1px glass inner border (highlights red/green on network alerts)
+        border_col = th.border
+        border_w = 1.0
+        if st.mode == "toast" and st.toast and st.toast.kind in ("wifi_off", "wifi_on"):
+            border_col = _with_alpha(st.toast.accent, 0.85)
+            border_w = 1.5
+        self._stroke_rrect(g, x + 0.5, y + 0.5, w - 1.0, h - 1.0, max(1.0, r - 0.5), border_col, border_w, flat)
 
         # Privacy dots (orange=mic, green=camera)
         if st.sys and (st.sys.mic_in_use or st.sys.cam_in_use):
@@ -710,13 +715,15 @@ class UiRenderer:
                 self._text(g, f"{pct}%", bx + bw + 5.0, y, 38.0, h, "bold", 0xFFFFFFFF, "left")
             return
 
-        # SLIDE 0: CLOCK + DATE + WEATHER (+ Shefo live dot)
+        # SLIDE 0: CLOCK + DATE + WEATHER (+ Shefo live dot; red when offline)
         now = datetime.datetime.now()
         t_str = now.strftime("%H:%M")
         d_str = now.strftime("%a, %b %d")
-        self._fill_circle(g, x + pad + 3.0, cy, 3.2, th.accent)
+        is_offline = bool(st.sys and (st.sys.net.link_type == "none" or not st.sys.net.internet_connected))
+        self._fill_circle(g, x + pad + 3.0, cy, 3.2, 0xFFFF453A if is_offline else th.accent)
         self._text(g, t_str, x + pad + 11.0, y, 48.0, h, "bold", 0xFFFFFFFF, "left")
-        self._text(g, d_str, x + 68.0, y, w - 134.0, h, "sub", 0xACEBEBF5, "left")
+        self._text(g, "Offline" if is_offline else d_str, x + 68.0, y, w - 134.0, h, "sub",
+                   0xFFFF6B6B if is_offline else 0xACEBEBF5, "left")
 
         if st.cfg and st.cfg.show_weather and st.weather and st.weather.valid:
             self._draw_weather_icon(g, x + w - pad - 38.0, cy, 13.0, st.weather.weather_code, st.weather.is_day)
@@ -916,12 +923,15 @@ class UiRenderer:
         hdr_h = 28.0
         cy = top_y + hdr_h * 0.5
 
-        # Brand chip: "Shefo Island"
-        self._fill_rrect(g, x + pad, top_y + 2.0, 110.0, hdr_h - 4.0, 12.0, 0x16FFFFFF)
+        # Brand chip: "Shefo Island" (or active media / live network alert)
+        has_net_alert = bool(st.toast and st.toast.kind in ("wifi_off", "wifi_on"))
+        self._fill_rrect(g, x + pad, top_y + 2.0, 114.0, hdr_h - 4.0, 12.0,
+                         _with_alpha(st.toast.accent, 0.22) if has_net_alert else 0x16FFFFFF)
         live_m = bool(st.media and st.media.has_media and st.media.is_playing)
-        self._fill_circle(g, x + pad + 10.0, cy, 3.3, 0xFF30D158 if live_m else th.accent)
-        chip_txt = st.media.app_name if live_m else "Shefo Island"
-        self._text(g, chip_txt, x + pad + 18.0, top_y, 88.0, hdr_h, "smallb", 0xF2FFFFFF, "left")
+        dot_col = st.toast.accent if has_net_alert else (0xFF30D158 if live_m else th.accent)
+        self._fill_circle(g, x + pad + 10.0, cy, 3.3, dot_col)
+        chip_txt = st.toast.title if has_net_alert else (st.media.app_name if live_m else "Shefo Island")
+        self._text(g, chip_txt, x + pad + 18.0, top_y, 92.0, hdr_h, "smallb", 0xF2FFFFFF, "left")
 
         # Center segmented tabs
         tabs = ("Media", "Apps", "Shelf", "Timer", "System")

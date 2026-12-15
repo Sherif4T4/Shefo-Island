@@ -155,6 +155,7 @@ def _com_release(ptr: Optional[ctypes.c_void_p]) -> None:
 @dataclass
 class WifiTelemetry:
     link_type: str = "none"        # "wifi" | "ethernet" | "none"
+    wifi_connected: bool = False   # True iff hardware Wi-Fi adapter is connected
     internet_connected: bool = False
     ssid: str = ""
     adapter_name: str = ""
@@ -892,10 +893,6 @@ class TelemetryManager:
     # ---------- LIVE WI-FI ACTIVITY (FIXED FOR WINDOWS 11 24H2!) ----------
     def _query_nlm(self) -> Tuple[str, bool]:
         # INetworkListManager works even when Windows 11 Location Services are OFF!
-        self._nlm_tick += 1
-        if self._nlm_tick > 1 and (self._nlm_tick % 3 != 0):
-            return self._cached_nlm_ssid, self._cached_nlm_inet
-
         ssid = ""
         inet = False
         p_nlm = ctypes.c_void_p()
@@ -992,8 +989,9 @@ class TelemetryManager:
         if chosen is not None:
             rx_tot, tx_tot, rx_spd, tx_spd, alias, desc = chosen
             w.link_type = "wifi" if chosen_is_wifi else "ethernet"
+            w.wifi_connected = chosen_is_wifi
             w.adapter_name = alias
-            w.ssid = nlm_ssid or alias
+            w.ssid = (nlm_ssid or alias) if chosen_is_wifi else alias
             w.wifi_gen = _detect_wifi_gen(desc) if chosen_is_wifi else "Ethernet"
             w.link_mbps = int(max(rx_spd, tx_spd) // 1_000_000)
 
@@ -1035,6 +1033,7 @@ class TelemetryManager:
         else:
             self._has_net_baseline = False
             w.link_type = "none"
+            w.wifi_connected = False
             w.internet_connected = False
 
         total_kbps = (w.rx_bps + w.tx_bps) / 1024.0

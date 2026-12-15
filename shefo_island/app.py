@@ -227,9 +227,11 @@ class IslandApp:
         # Previous telemetry states for change toasts
         self._has_prev_net = False
         self._prev_link = "none"
+        self._prev_wifi = False
         self._prev_inet = False
         self._prev_ssid = ""
         self._net_down_at = 0.0
+        self._wifi_down_at = 0.0
 
         self._has_prev_batt = False
         self._prev_charging = False
@@ -322,6 +324,7 @@ class IslandApp:
         self.media = self.tel.poll_media()
         self._has_prev_net = True
         self._prev_link = self.sys.net.link_type
+        self._prev_wifi = self.sys.net.wifi_connected
         self._prev_inet = self.sys.net.internet_connected
         self._prev_ssid = self.sys.net.ssid
         if self.sys.has_battery:
@@ -674,24 +677,36 @@ class IslandApp:
                     self.peek_until = time.monotonic() + 3.0
                     self._start_anim()
 
-        # 3. Wi-Fi / Network change toasts
+        # 3. Wi-Fi / Network disconnect & reconnect alerts
         if self.cfg.net_toasts and self._has_prev_net:
             n = self.sys.net
-            if self._prev_inet and not n.internet_connected:
+            if self._prev_wifi and not n.wifi_connected:
+                self._wifi_down_at = time.monotonic()
+                sub = "Using LAN" if n.link_type == "ethernet" else "Offline"
+                self._show_toast("wifi_off", "Wi-Fi Disconnected", sub, -1.0, 0xFFFF453A, 4.5)
+            elif not self._prev_wifi and n.wifi_connected:
+                sub = n.ssid or "Wi-Fi"
+                if self._wifi_down_at > 0:
+                    sec = int(time.monotonic() - self._wifi_down_at)
+                    dur_s = f"{sec}s" if sec < 60 else f"{sec // 60}m"
+                    sub = f"{sub} \u00b7 after {dur_s}" if sub else f"after {dur_s}"
+                    self._wifi_down_at = 0.0
+                self._show_toast("wifi_on", "Wi-Fi Connected", sub, -1.0, 0xFF30D158, 4.0)
+            elif self._prev_inet and not n.internet_connected:
                 self._net_down_at = time.monotonic()
-                self._show_toast("wifi_off", "Wi-Fi disconnected" if n.link_type == "none" else "Internet lost",
-                                 "Offline", -1.0, 0xFFFF453A, 4.0)
+                self._show_toast("wifi_off", "Internet Lost", "No connection", -1.0, 0xFFFF453A, 4.5)
             elif not self._prev_inet and n.internet_connected:
                 sub = n.ssid or ("Wi-Fi" if n.link_type == "wifi" else "Ethernet")
                 if self._net_down_at > 0:
                     sec = int(time.monotonic() - self._net_down_at)
                     sub = f"after {sec}s" if sec < 60 else f"after {sec // 60}m"
                     self._net_down_at = 0.0
-                self._show_toast("wifi_on", "Back online", sub, -1.0, 0xFF30D158, 3.5)
-            elif n.link_type == "wifi" and n.internet_connected and (self._prev_link != "wifi" or (n.ssid and n.ssid != self._prev_ssid)):
-                self._show_toast("wifi_on", "Connected to Wi-Fi", n.ssid, -1.0, 0xFF30D158, 3.2)
+                self._show_toast("wifi_on", "Back Online", sub, -1.0, 0xFF30D158, 3.8)
+            elif n.wifi_connected and n.ssid and self._prev_ssid and n.ssid != self._prev_ssid:
+                self._show_toast("wifi_on", "Wi-Fi Switched", n.ssid, -1.0, 0xFF30D158, 3.5)
         self._has_prev_net = True
         self._prev_link = self.sys.net.link_type
+        self._prev_wifi = self.sys.net.wifi_connected
         self._prev_inet = self.sys.net.internet_connected
         self._prev_ssid = self.sys.net.ssid
 
