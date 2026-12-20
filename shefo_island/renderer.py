@@ -8,7 +8,7 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .config import AppConfig, POSITIONS, THEMES, VERTICAL_POSITIONS, get_theme
+from .config import AppConfig, POSITIONS, STYLES, THEMES, VERTICAL_POSITIONS, get_theme
 from .telemetry import MediaState, SystemTelemetry, WeatherData, format_bytes, format_speed
 
 
@@ -633,51 +633,102 @@ class UiRenderer:
     def _draw_shell(self, g, st: RenderState, x: float, y: float, w: float, h: float, r: float) -> None:
         th = get_theme(st.cfg.theme_index if st.cfg else 0)
         flat = self._resolve_flat_edge(st)
+        sty = st.style or "pill"
+        is_hard_dark = (th.name == "Dark")
+        sec_accent = th.accent2 if th.accent2 else th.accent
 
-        # Soft layered ambient shadow
-        for i in range(4, 0, -1):
-            ex = i * 2.6
-            yo = i * 2.0
-            self._fill_rrect(g, x - ex, y + yo - ex * 0.3, w + ex * 2.0, h + ex * 1.2, r + ex * 0.55, 0x16000000, flat)
+        # Outer shadow / Neon bloom
+        if sty == "neon":
+            for i, a_bl in ((3, 0.07), (2, 0.13), (1, 0.22)):
+                ex = i * 2.8
+                self._fill_rrect(g, x - ex, y - ex * 0.6, w + ex * 2.0, h + ex * 1.4, r + ex * 0.65,
+                                 _with_alpha(th.accent, a_bl), flat)
+        elif sty == "minimal":
+            for i in range(2, 0, -1):
+                ex = i * 1.5
+                yo = i * 1.4
+                self._fill_rrect(g, x - ex, y + yo - ex * 0.2, w + ex * 2.0, h + ex * 0.8, r + ex * 0.4, 0x16000000, flat)
+        else:
+            for i in range(4, 0, -1):
+                ex = i * 2.6
+                yo = i * 2.0
+                self._fill_rrect(g, x - ex, y + yo - ex * 0.3, w + ex * 2.0, h + ex * 1.2, r + ex * 0.55, 0x16000000, flat)
 
         clip_path = self._make_rrect_path(x, y, w, h, r, flat)
         gdiplus.GdipSetClipPath(g, clip_path, 0)
 
-        # Vertical glass gradient fill (WrapModeTileFlipXY=3 prevents any edge seam)
+        # Vertical gradient fill (frosted translucent for Glass, matte for Minimal, rich for Pill/Notch/Neon)
+        if sty == "glass":
+            bg_t = _with_alpha(th.bg_top, 0.72)
+            bg_b = _with_alpha(th.bg_bottom, 0.78)
+        elif sty == "minimal":
+            bg_t = _with_alpha(th.bg_top, 0.96)
+            bg_b = _with_alpha(th.bg_bottom, 0.98)
+        else:
+            bg_t, bg_b = th.bg_top, th.bg_bottom
+
         lb = ctypes.c_void_p()
         p1, p2 = PointF(x, y), PointF(x, y + h + 1.0)
-        gdiplus.GdipCreateLineBrush(ctypes.byref(p1), ctypes.byref(p2), th.bg_top, th.bg_bottom, 3, ctypes.byref(lb))
+        gdiplus.GdipCreateLineBrush(ctypes.byref(p1), ctypes.byref(p2), bg_t, bg_b, 3, ctypes.byref(lb))
         gdiplus.GdipFillRectangle(g, lb, x, y, w, h)
         gdiplus.GdipDeleteBrush(lb)
 
-        # Smooth diagonal ambient accent glow spanning full capsule (suppressed for Dark OLED)
-        is_hard_dark = (th.name == "Dark")
-        glow_a = 0.02 if is_hard_dark else (0.16 if st.mode in ("expanded", "peek") else 0.12)
-        gl = ctypes.c_void_p()
-        gp1, gp2 = PointF(x, y + h), PointF(x + w, y)
-        gdiplus.GdipCreateLineBrush(ctypes.byref(gp1), ctypes.byref(gp2),
-                                    _with_alpha(th.accent, glow_a), _with_alpha(th.accent, 0.0), 3, ctypes.byref(gl))
-        gdiplus.GdipFillRectangle(g, gl, x, y, w, h)
-        gdiplus.GdipDeleteBrush(gl)
+        # Diagonal ambient accent glow (dual-tone when accent2 is configured!)
+        if sty != "minimal":
+            glow_a = 0.02 if is_hard_dark else (0.22 if sty == "neon" else (0.18 if st.mode in ("expanded", "peek") else 0.13))
+            c1 = _with_alpha(th.accent, glow_a)
+            c2 = _with_alpha(sec_accent, glow_a * 0.85 if th.accent2 else 0.0)
+            gl = ctypes.c_void_p()
+            gp1, gp2 = PointF(x, y + h), PointF(x + w, y)
+            gdiplus.GdipCreateLineBrush(ctypes.byref(gp1), ctypes.byref(gp2), c1, c2, 3, ctypes.byref(gl))
+            gdiplus.GdipFillRectangle(g, gl, x, y, w, h)
+            gdiplus.GdipDeleteBrush(gl)
 
-        # Subtle top glass specular sheen (ultra-minimal in Hard Dark)
-        sh = ctypes.c_void_p()
-        sp1, sp2 = PointF(x, y), PointF(x, y + h * 0.42 + 1.0)
-        gdiplus.GdipCreateLineBrush(ctypes.byref(sp1), ctypes.byref(sp2),
-                                    0x06FFFFFF if is_hard_dark else 0x16FFFFFF, 0x00FFFFFF, 3, ctypes.byref(sh))
-        gdiplus.GdipFillRectangle(g, sh, x, y, w, h * 0.42)
-        gdiplus.GdipDeleteBrush(sh)
+        # Specular glass sheen
+        if sty == "glass":
+            sh = ctypes.c_void_p()
+            sp1, sp2 = PointF(x, y), PointF(x, y + h * 0.48 + 1.0)
+            gdiplus.GdipCreateLineBrush(ctypes.byref(sp1), ctypes.byref(sp2), 0x2EFFFFFF, 0x04FFFFFF, 3, ctypes.byref(sh))
+            gdiplus.GdipFillRectangle(g, sh, x, y, w, h * 0.48)
+            gdiplus.GdipDeleteBrush(sh)
+            # Bottom frosted caustic edge sheen
+            cs = ctypes.c_void_p()
+            cp1, cp2 = PointF(x, y + h), PointF(x, y + h * 0.78)
+            gdiplus.GdipCreateLineBrush(ctypes.byref(cp1), ctypes.byref(cp2), 0x10FFFFFF, 0x00FFFFFF, 3, ctypes.byref(cs))
+            gdiplus.GdipFillRectangle(g, cs, x, y + h * 0.78, w, h * 0.22)
+            gdiplus.GdipDeleteBrush(cs)
+        elif sty != "minimal":
+            sh = ctypes.c_void_p()
+            sp1, sp2 = PointF(x, y), PointF(x, y + h * 0.42 + 1.0)
+            gdiplus.GdipCreateLineBrush(ctypes.byref(sp1), ctypes.byref(sp2),
+                                        0x06FFFFFF if is_hard_dark else 0x16FFFFFF, 0x00FFFFFF, 3, ctypes.byref(sh))
+            gdiplus.GdipFillRectangle(g, sh, x, y, w, h * 0.42)
+            gdiplus.GdipDeleteBrush(sh)
 
         gdiplus.GdipResetClip(g)
         gdiplus.GdipDeletePath(clip_path)
 
-        # Crisp 1px glass inner border (highlights red/green on network alerts)
-        border_col = th.border
-        border_w = 1.0
+        # Inner border tailored per style (network alerts still override to red/green)
+        if sty == "neon":
+            border_col = _with_alpha(th.accent, 0.88)
+            border_w = 1.6
+        elif sty == "glass":
+            border_col = 0x52FFFFFF
+            border_w = 1.2
+        elif sty == "minimal":
+            border_col = _with_alpha(th.border, 0.75) if th.name != "Dark" else 0x22FFFFFF
+            border_w = 0.9
+        else:
+            border_col = th.border
+            border_w = 1.0
         if st.mode == "toast" and st.toast and st.toast.kind in ("wifi_off", "wifi_on"):
             border_col = _with_alpha(st.toast.accent, 0.85)
             border_w = 1.5
         self._stroke_rrect(g, x + 0.5, y + 0.5, w - 1.0, h - 1.0, max(1.0, r - 0.5), border_col, border_w, flat)
+        if sty == "glass" and h >= 28.0:
+            self._stroke_rrect(g, x + 1.6, y + 1.6, w - 3.2, h - 3.2, max(1.0, r - 1.6), 0x1CFFFFFF, 0.8, flat)
+        elif sty == "neon" and th.accent2 and h >= 28.0:
+            self._stroke_rrect(g, x + 1.8, y + 1.8, w - 3.6, h - 3.6, max(1.0, r - 1.8), _with_alpha(th.accent2, 0.34), 0.9, flat)
 
         # Privacy dots (orange=mic, green=camera)
         if st.sys and (st.sys.mic_in_use or st.sys.cam_in_use):
@@ -1512,79 +1563,99 @@ class UiRenderer:
         tx = x + 56.0
         rw = w - 56.0
 
-        # Row 1: 8 Theme Swatches
-        self._text(g, "THEME", x, y, 54.0, 22.0, "tiny", 0x8CEBEBF5, "left")
-        sw_w = (rw - (len(THEMES) - 1) * 4.0) / len(THEMES)
-        for i, t in enumerate(THEMES):
-            sx = tx + i * (sw_w + 4.0)
-            self._add_hit(sx, y, sw_w, 22.0, "theme", i)
+        # Row 1 (2 sub-rows x 6 swatches = 12 themes)
+        self._text(g, "THEME", x, y, 54.0, 39.0, "tiny", 0x8CEBEBF5, "left")
+        cols = 6
+        sw_w = (rw - (cols - 1) * 4.0) / cols
+        for i, t in enumerate(THEMES[:12]):
+            tr, tc = divmod(i, cols)
+            sx = tx + tc * (sw_w + 4.0)
+            sy = y + tr * 21.0
+            self._add_hit(sx, sy, sw_w, 18.0, "theme", i)
             sel = (st.cfg.theme_index == i)
-            self._fill_rrect(g, sx, y, sw_w, 22.0, 7.5, 0x2AFFFFFF if sel else 0x12FFFFFF)
-            self._stroke_rrect(g, sx, y, sw_w, 22.0, 7.5, t.accent if sel else 0x1AFFFFFF, 1.3 if sel else 1.0)
-            self._fill_circle(g, sx + 7.5, y + 11.0, 3.0, t.accent)
-            self._text(g, t.name, sx + 12.5, y, sw_w - 14.0, 22.0, "tiny", 0xFFFFFFFF if sel else 0xD4FFFFFF, "left")
+            hov = (st.hover_id == "theme" and st.hover_index == i)
+            self._fill_rrect(g, sx, sy, sw_w, 18.0, 6.5, 0x2AFFFFFF if sel else (0x1DFFFFFF if hov else 0x11FFFFFF))
+            self._stroke_rrect(g, sx, sy, sw_w, 18.0, 6.5, t.accent if sel else 0x18FFFFFF, 1.25 if sel else 0.9)
+            if t.accent2:
+                self._fill_circle(g, sx + 7.5, sy + 9.0, 2.8, t.accent)
+                self._fill_circle(g, sx + 11.2, sy + 9.0, 2.3, t.accent2)
+                lbl_x = sx + 15.5
+            else:
+                self._fill_circle(g, sx + 8.0, sy + 9.0, 2.9, t.accent)
+                lbl_x = sx + 13.5
+            self._text(g, t.name, lbl_x, sy, (sx + sw_w) - lbl_x - 2.0, 18.0, "tiny", 0xFFFFFFFF if sel else 0xD6FFFFFF, "left")
 
-        # Row 2: Style (Pill / Notch) + Orientation (Horiz / Vert) + Weather Location (Set City / Auto)
-        py_lay = y + 28.0
-        self._text(g, "STYLE", x, py_lay, 54.0, 23.0, "tiny", 0x8CEBEBF5, "left")
+        # Row 2: 5 Island Styles (Pill / Notch / Glass / Neon / Minimal)
+        py_sty = y + 44.0
+        self._text(g, "STYLE", x, py_sty, 54.0, 20.0, "tiny", 0x8CEBEBF5, "left")
+        st_w = (rw - (len(STYLES) - 1) * 5.0) / len(STYLES)
+        for i, (skey, slabel) in enumerate(STYLES):
+            sx = tx + i * (st_w + 5.0)
+            self._add_hit(sx, py_sty, st_w, 20.0, "style", i)
+            sel_s = (st.cfg.style == skey)
+            hov_s = (st.hover_id == "style" and st.hover_index == i)
+            self._fill_rrect(g, sx, py_sty, st_w, 20.0, 7.0,
+                             th.accent_soft if sel_s else (0x22FFFFFF if hov_s else 0x12FFFFFF))
+            self._stroke_rrect(g, sx, py_sty, st_w, 20.0, 7.0,
+                               th.accent if sel_s else 0x1AFFFFFF, 1.2 if sel_s else 1.0)
+            self._text(g, slabel, sx, py_sty, st_w, 20.0, "smallb",
+                       th.accent if sel_s else 0xE6FFFFFF, "center")
 
-        def seg_pair(sx0: float, sw0: float, labels, active_idx: int, hid: str):
-            half = (sw0 - 4.0) * 0.5
-            for idx_p, lbl_p in enumerate(labels):
-                bx = sx0 + idx_p * (half + 4.0)
-                self._add_hit(bx, py_lay, half, 23.0, hid, idx_p)
-                sel_p = (active_idx == idx_p)
-                hov_p = (st.hover_id == hid and st.hover_index == idx_p)
-                self._fill_rrect(g, bx, py_lay, half, 23.0, 8.0,
-                                 th.accent_soft if sel_p else (0x22FFFFFF if hov_p else 0x12FFFFFF))
-                self._stroke_rrect(g, bx, py_lay, half, 23.0, 8.0,
-                                   th.accent if sel_p else 0x1AFFFFFF, 1.2 if sel_p else 1.0)
-                self._text(g, lbl_p, bx, py_lay, half, 23.0, "smallb",
-                           th.accent if sel_p else 0xE2FFFFFF, "center")
+        # Row 3: Layout Orientation (Horiz / Vert) + Weather Location (City / Auto)
+        py_lay = y + 69.0
+        self._text(g, "LAYOUT", x, py_lay, 54.0, 20.0, "tiny", 0x8CEBEBF5, "left")
+        half = (112.0 - 4.0) * 0.5
+        for idx_p, lbl_p in enumerate(("Horiz", "Vert")):
+            bx = tx + idx_p * (half + 4.0)
+            self._add_hit(bx, py_lay, half, 20.0, "orientation", idx_p)
+            sel_p = ((1 if st.cfg.orientation == "vertical" else 0) == idx_p)
+            hov_p = (st.hover_id == "orientation" and st.hover_index == idx_p)
+            self._fill_rrect(g, bx, py_lay, half, 20.0, 7.0,
+                             th.accent_soft if sel_p else (0x22FFFFFF if hov_p else 0x12FFFFFF))
+            self._stroke_rrect(g, bx, py_lay, half, 20.0, 7.0,
+                               th.accent if sel_p else 0x1AFFFFFF, 1.2 if sel_p else 1.0)
+            self._text(g, lbl_p, bx, py_lay, half, 20.0, "smallb",
+                       th.accent if sel_p else 0xE2FFFFFF, "center")
 
-        seg_pair(tx, 108.0, ("Pill", "Notch"), 1 if st.cfg.style == "notch" else 0, "style")
-        seg_pair(tx + 116.0, 118.0, ("Horiz", "Vert"), 1 if st.cfg.orientation == "vertical" else 0, "orientation")
-
-        # Weather Location inline right beside Style/Orientation
-        loc_x = tx + 244.0
+        loc_x = tx + 122.0
         loc_w = (x + w) - loc_x
         cur_city = st.cfg.weather_city if st.cfg.weather_city else (
             st.weather.city if (st.weather and st.weather.valid and st.weather.city) else "Auto"
         )
-        city_pill_w = max(60.0, loc_w - 104.0)
-        self._fill_rrect(g, loc_x, py_lay, city_pill_w, 23.0, 8.0, 0x0FFFFFFF)
-        self._text(g, f"\u2600 {cur_city}", loc_x + 7.0, py_lay, city_pill_w - 10.0, 23.0, "small", 0xECFFFFFF, "left")
+        city_pill_w = max(80.0, loc_w - 104.0)
+        self._fill_rrect(g, loc_x, py_lay, city_pill_w, 20.0, 7.0, 0x0FFFFFFF)
+        self._text(g, f"\u2600 {cur_city}", loc_x + 7.0, py_lay, city_pill_w - 10.0, 20.0, "small", 0xECFFFFFF, "left")
 
         set_x = loc_x + city_pill_w + 5.0
-        self._add_hit(set_x, py_lay, 54.0, 23.0, "set_city")
-        self._fill_rrect(g, set_x, py_lay, 54.0, 23.0, 8.0, th.accent_soft if st.hover_id == "set_city" else 0x18FFFFFF)
-        self._stroke_rrect(g, set_x, py_lay, 54.0, 23.0, 8.0, _with_alpha(th.accent, 0.55), 1.0)
-        self._text(g, "City", set_x, py_lay, 54.0, 23.0, "smallb", th.accent, "center")
+        self._add_hit(set_x, py_lay, 54.0, 20.0, "set_city")
+        self._fill_rrect(g, set_x, py_lay, 54.0, 20.0, 7.0, th.accent_soft if st.hover_id == "set_city" else 0x18FFFFFF)
+        self._stroke_rrect(g, set_x, py_lay, 54.0, 20.0, 7.0, _with_alpha(th.accent, 0.55), 1.0)
+        self._text(g, "City", set_x, py_lay, 54.0, 20.0, "smallb", th.accent, "center")
 
         auto_x = set_x + 59.0
-        self._add_hit(auto_x, py_lay, 40.0, 23.0, "auto_city")
+        self._add_hit(auto_x, py_lay, 40.0, 20.0, "auto_city")
         is_auto = not bool(st.cfg.weather_city)
-        self._fill_rrect(g, auto_x, py_lay, 40.0, 23.0, 8.0, 0x24FFFFFF if st.hover_id == "auto_city" else 0x12FFFFFF)
-        self._text(g, "Auto", auto_x, py_lay, 40.0, 23.0, "tiny", 0xFFFFFFFF if is_auto else 0x9CEBEBF5, "center")
+        self._fill_rrect(g, auto_x, py_lay, 40.0, 20.0, 7.0, 0x24FFFFFF if st.hover_id == "auto_city" else 0x12FFFFFF)
+        self._text(g, "Auto", auto_x, py_lay, 40.0, 20.0, "tiny", 0xFFFFFFFF if is_auto else 0x9CEBEBF5, "center")
 
-        # Row 3: 6 Dynamic Position Presets (Horizontal or Vertical)
-        py_pos = y + 57.0
-        self._text(g, "POSITION", x, py_pos, 54.0, 23.0, "tiny", 0x8CEBEBF5, "left")
+        # Row 4: 6 Dynamic Position Presets (Horizontal or Vertical)
+        py_pos = y + 94.0
+        self._text(g, "POSITION", x, py_pos, 54.0, 20.0, "tiny", 0x8CEBEBF5, "left")
         pos_list = VERTICAL_POSITIONS if st.cfg.orientation == "vertical" else POSITIONS
         pw_pos = (rw - (len(pos_list) - 1) * 5.0) / len(pos_list)
         for i, (pkey, plabel) in enumerate(pos_list):
             px = tx + i * (pw_pos + 5.0)
-            self._add_hit(px, py_pos, pw_pos, 23.0, "position", i)
+            self._add_hit(px, py_pos, pw_pos, 20.0, "position", i)
             sel = (st.cfg.position == pkey)
             hov = (st.hover_id == "position" and st.hover_index == i)
-            self._fill_rrect(g, px, py_pos, pw_pos, 23.0, 8.0,
+            self._fill_rrect(g, px, py_pos, pw_pos, 20.0, 7.0,
                              th.accent_soft if sel else (0x22FFFFFF if hov else 0x12FFFFFF))
-            self._stroke_rrect(g, px, py_pos, pw_pos, 23.0, 8.0,
+            self._stroke_rrect(g, px, py_pos, pw_pos, 20.0, 7.0,
                                th.accent if sel else 0x1AFFFFFF, 1.2 if sel else 1.0)
-            self._text(g, plabel, px, py_pos, pw_pos, 23.0, "smallb",
+            self._text(g, plabel, px, py_pos, pw_pos, 20.0, "smallb",
                        th.accent if sel else 0xE6FFFFFF, "center")
 
-        # Rows 4..6: 5 Toggles + VS Code Mode selector (Thin Line / Hide / Normal)
+        # Rows 5..7: 5 Toggles + VS Code Mode selector (Thin Line / Hide / Normal)
         toggles = (
             ("Launch at Startup", st.cfg.launch_at_startup),
             ("Spotify / Media Lyrics", st.cfg.show_lyrics),
@@ -1595,35 +1666,34 @@ class UiRenderer:
         )
         vs_labels = {"thin": "Thin Line", "hide": "Hide", "normal": "Normal"}
         col_w = (w - 12.0) * 0.5
-        ry0 = y + 89.0
+        ry0 = y + 120.0
         for i, (lbl, val) in enumerate(toggles):
             r, c = divmod(i, 2)
-            rx, ry = x + c * (col_w + 12.0), ry0 + r * 29.0
-            self._add_hit(rx, ry, col_w, 24.0, "toggle", i)
+            rx, ry = x + c * (col_w + 12.0), ry0 + r * 23.0
+            self._add_hit(rx, ry, col_w, 20.0, "toggle", i)
             hov = (st.hover_id == "toggle" and st.hover_index == i)
-            self._fill_rrect(g, rx, ry, col_w, 24.0, 8.0, 0x1CFFFFFF if hov else 0x0EFFFFFF)
+            self._fill_rrect(g, rx, ry, col_w, 20.0, 7.0, 0x1CFFFFFF if hov else 0x0EFFFFFF)
 
             if val is None:
-                # VS Code 3-mode pill badge (Thin Line / Hide / Normal)
-                self._text(g, lbl, rx + 10.0, ry, col_w - 84.0, 24.0, "small", 0xEAFFFFFF, "left")
+                self._text(g, lbl, rx + 10.0, ry, col_w - 84.0, 20.0, "small", 0xEAFFFFFF, "left")
                 cur_vs = vs_labels.get(st.cfg.vscode_mode, "Thin Line")
                 badge_col = (0xFF30D158 if th.name == "Dark" else th.accent) if st.cfg.vscode_mode != "normal" else 0xB8EBEBF5
                 bx = rx + col_w - 72.0
-                self._fill_rrect(g, bx, ry + 3.0, 66.0, 18.0, 6.5, _with_alpha(badge_col, 0.22))
-                self._stroke_rrect(g, bx, ry + 3.0, 66.0, 18.0, 6.5, _with_alpha(badge_col, 0.55), 0.9)
-                self._text(g, cur_vs, bx, ry + 3.0, 66.0, 18.0, "tiny", badge_col, "center")
+                self._fill_rrect(g, bx, ry + 2.0, 66.0, 16.0, 6.0, _with_alpha(badge_col, 0.22))
+                self._stroke_rrect(g, bx, ry + 2.0, 66.0, 16.0, 6.0, _with_alpha(badge_col, 0.55), 0.9)
+                self._text(g, cur_vs, bx, ry + 2.0, 66.0, 16.0, "tiny", badge_col, "center")
             else:
-                self._text(g, lbl, rx + 10.0, ry, col_w - 46.0, 24.0, "small", 0xEAFFFFFF, "left")
-                sw_x, sw_cy = rx + col_w - 36.0, ry + 12.0
+                self._text(g, lbl, rx + 10.0, ry, col_w - 46.0, 20.0, "small", 0xEAFFFFFF, "left")
+                sw_x, sw_cy = rx + col_w - 35.0, ry + 10.0
                 is_mono_accent = th.name in ("Dark", "Carbon")
                 track_on = 0xFF30D158 if th.name == "Dark" else th.accent
                 track_off = 0x24FFFFFF if is_mono_accent else 0x2EFFFFFF
-                self._fill_rrect(g, sw_x, sw_cy - 7.5, 30.0, 15.0, 7.5, track_on if val else track_off)
+                self._fill_rrect(g, sw_x, sw_cy - 6.5, 28.0, 13.0, 6.5, track_on if val else track_off)
                 if not val:
-                    self._stroke_rrect(g, sw_x, sw_cy - 7.5, 30.0, 15.0, 7.5, 0x34FFFFFF, 1.0)
-                kx = (sw_x + 22.0) if val else (sw_x + 8.0)
+                    self._stroke_rrect(g, sw_x, sw_cy - 6.5, 28.0, 13.0, 6.5, 0x34FFFFFF, 1.0)
+                kx = (sw_x + 21.0) if val else (sw_x + 7.0)
                 knob_col = 0xFF09090B if (val and th.name == "Carbon") else 0xFFFFFFFF
-                self._fill_circle(g, kx, sw_cy, 5.5, knob_col)
+                self._fill_circle(g, kx, sw_cy, 4.8, knob_col)
 
     # ---------- Master Render & Present ----------
     def render_and_present(self, hwnd: int, win_x: int, win_y: int, st: RenderState) -> bool:

@@ -7,7 +7,7 @@ import time
 from typing import List, Optional
 
 from .config import (
-    AppConfig, POSITIONS, VERTICAL_POSITIONS, QuickApp, ShelfItem, get_icon_path, get_theme,
+    AppConfig, POSITIONS, STYLES, VERTICAL_POSITIONS, QuickApp, ShelfItem, get_icon_path, get_theme,
     load_config, save_config, set_startup_enabled,
 )
 from .renderer import RenderState, SpringVal, TimerState, ToastState, UiRenderer
@@ -71,6 +71,7 @@ user32.CloseClipboard.argtypes = []
 user32.MessageBeep.argtypes = [wt.UINT]
 user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
 user32.MonitorFromPoint.restype = wt.HMONITOR
+user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
 
 kernel32.GlobalLock.argtypes = [wt.HANDLE]
 kernel32.GlobalLock.restype = ctypes.c_void_p
@@ -244,6 +245,7 @@ class IslandApp:
         self._ignore_next_clip = False
         self._last_peek_key = ""
         self._weather_sec = 0
+        self._fg_poll_toggle = False
 
         # Springs
         self.sp_w = SpringVal(48.0 if self.cfg.orientation == "vertical" else 266.0)
@@ -448,9 +450,10 @@ class IslandApp:
 
         self._sync_click_out_watcher()
         is_vert = (self.cfg.orientation == "vertical")
+        is_min = (self.cfg.style == "minimal")
         if self.expanded or self.pinned:
             self.mode = "expanded"
-            self.sp_w.target, self.sp_h.target, self.sp_r.target = 584.0, 256.0, 28.0
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 584.0, 256.0, (16.0 if is_min else 28.0)
             self.sp_morph.target = 1.0
         elif self.vscode_active and self.cfg.vscode_mode == "thin" and not has_toast:
             self.mode = "thin"
@@ -461,31 +464,31 @@ class IslandApp:
             self.sp_morph.target = 0.0
         elif has_toast:
             self.mode = "toast"
-            self.sp_w.target, self.sp_h.target, self.sp_r.target = 356.0, 38.0, 19.0
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 356.0, 38.0, (10.0 if is_min else 19.0)
             self.sp_morph.target = 0.0
         elif has_peek:
             self.mode = "peek"
-            self.sp_w.target, self.sp_h.target, self.sp_r.target = 416.0, 82.0, 26.0
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 416.0, 82.0, (16.0 if is_min else 26.0)
             self.sp_morph.target = 0.0
         elif has_compact:
             self.mode = "compact"
             if is_vert:
-                self.sp_w.target, self.sp_h.target, self.sp_r.target = 48.0, 128.0, 22.0
+                self.sp_w.target, self.sp_h.target, self.sp_r.target = 48.0, 128.0, (10.0 if is_min else 22.0)
             else:
                 has_lyr = bool(self.cfg.show_lyrics and self.media.has_media and self.media.lyrics.found and self.media.lyrics.current_line)
                 if has_lyr:
-                    self.sp_w.target, self.sp_h.target, self.sp_r.target = 392.0, 44.0, 22.0
+                    self.sp_w.target, self.sp_h.target, self.sp_r.target = 392.0, 44.0, (10.0 if is_min else 22.0)
                 else:
-                    self.sp_w.target, self.sp_h.target, self.sp_r.target = 336.0, 36.0, 18.0
+                    self.sp_w.target, self.sp_h.target, self.sp_r.target = 336.0, 36.0, (10.0 if is_min else 18.0)
             self.sp_morph.target = 0.0
         else:
             self.mode = "idle"
             if is_vert:
-                self.sp_w.target, self.sp_h.target, self.sp_r.target = 48.0, 216.0, 22.0
+                self.sp_w.target, self.sp_h.target, self.sp_r.target = 48.0, 216.0, (10.0 if is_min else 22.0)
             else:
                 self.sp_w.target = 292.0 if self.idle_slide == 1 else 266.0
                 self.sp_h.target = 34.0
-                self.sp_r.target = 17.0
+                self.sp_r.target = 10.0 if is_min else 17.0
             self.sp_morph.target = 0.0
 
     def _start_anim(self) -> None:
@@ -507,6 +510,32 @@ class IslandApp:
         self._compute_targets()
         self._start_anim()
 
+    def _ensure_topmost(self) -> None:
+        if self.hwnd:
+            # HWND_TOPMOST (-1), SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            user32.SetWindowPos(ctypes.c_void_p(self.hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+    def _poll_foreground_state(self) -> None:
+        fs = bool(self.cfg.hide_in_fullscreen and not self.expanded and TelemetryManager.is_foreground_fullscreen(self.hwnd))
+        vs_now = TelemetryManager.is_foreground_vscode(self.hwnd)
+        if fs != self.fs_hidden or vs_now != self.vscode_active:
+            self.fs_hidden = fs
+            self.vscode_active = vs_now
+            self._compute_targets()
+            self._start_anim()
+
+        want_y = 0.0
+        if (self.cfg.smart_app_offset and self.cfg.orientation == "horizontal" and
+                self.cfg.position.startswith("top_") and abs(self.cfg.offset_y) <= 24 and not self.vscode_active):
+            flat_top = (self.cfg.style == "notch")
+            raw_off = TelemetryManager.get_foreground_app_offset_dip(self.hwnd, flat_top=flat_top, dpi_scale=self.dpi_scale)
+            if raw_off > 0.0:
+                want_y = max(0.0, raw_off - self.cfg.offset_y)
+        if abs(want_y - self.sp_app_y.target) > 0.5:
+            self.sp_app_y.target = want_y
+            self._ensure_topmost()
+            self._start_anim()
+
     def _render_now(self) -> None:
         vs_hide = bool(self.vscode_active and self.cfg.vscode_mode == "hide" and not self.expanded and not self.pinned)
         if self.user_hidden or self.fs_hidden or vs_hide:
@@ -515,6 +544,7 @@ class IslandApp:
             return
         if not user32.IsWindowVisible(self.hwnd):
             user32.ShowWindow(self.hwnd, 4)
+            self._ensure_topmost()
 
         vol, muted = self.tel.get_volume()
         cur_track_key = f"{self.media.artist}|{self.media.title}".lower() if (self.media.has_media and self.media.title) else ""
@@ -617,6 +647,11 @@ class IslandApp:
                                  0xFF38BDF8 if num else 0xFF94A3B8, 1.5)
         self._prev_caps, self._prev_num = caps, num
 
+        # Fast foreground transition check (~240ms) for snappy browser URL bar & VS Code mode
+        self._fg_poll_toggle = not self._fg_poll_toggle
+        if self._fg_poll_toggle:
+            self._poll_foreground_state()
+
         # Fast 120ms synced lyrics & album artwork arrival refresh!
         if self.media.has_media:
             prev_line = self.media.lyrics.current_line
@@ -632,21 +667,7 @@ class IslandApp:
 
     def _tick_1s(self) -> None:
         # 1. Fullscreen hide + VS Code mode (Thin Line / Hide / Normal) + Browser address bar offset
-        fs = bool(self.cfg.hide_in_fullscreen and not self.expanded and TelemetryManager.is_foreground_fullscreen(self.hwnd))
-        vs_now = TelemetryManager.is_foreground_vscode(self.hwnd)
-        if fs != self.fs_hidden or vs_now != self.vscode_active:
-            self.fs_hidden = fs
-            self.vscode_active = vs_now
-            self._compute_targets()
-            self._start_anim()
-
-        want_y = 0.0
-        if (self.cfg.smart_app_offset and self.cfg.orientation == "horizontal" and
-                self.cfg.position.startswith("top_") and self.cfg.offset_y == 0 and not self.vscode_active):
-            want_y = TelemetryManager.get_foreground_app_offset_dip(self.hwnd)
-        if abs(want_y - self.sp_app_y.target) > 0.5:
-            self.sp_app_y.target = want_y
-            self._start_anim()
+        self._poll_foreground_state()
 
         # 2. Poll CPU, RAM, Battery, Privacy, LIVE Wi-Fi Activity, and Media!
         self.tel.poll_fast(self.sys)
@@ -982,10 +1003,14 @@ class IslandApp:
             self.cfg.theme_index = idx
             save_config(self.cfg)
         elif hid == "style":
-            self.cfg.style = "notch" if idx == 1 else "pill"
-            self.cfg.dock_to_top = (self.cfg.style == "notch")
-            save_config(self.cfg)
-            self._update_window_pos()
+            if 0 <= idx < len(STYLES):
+                self.cfg.style = STYLES[idx][0]
+                self.cfg.dock_to_top = (self.cfg.style == "notch")
+                save_config(self.cfg)
+                self._update_window_pos()
+                self._poll_foreground_state()
+                self._compute_targets()
+                self._start_anim()
         elif hid == "orientation":
             new_ori = "vertical" if idx == 1 else "horizontal"
             if new_ori != self.cfg.orientation:
@@ -1020,7 +1045,12 @@ class IslandApp:
                 self.cfg.show_lyrics = not self.cfg.show_lyrics
             elif idx == 2:
                 self.cfg.smart_app_offset = not self.cfg.smart_app_offset
-                if not self.cfg.smart_app_offset:
+                if self.cfg.smart_app_offset:
+                    if self.cfg.offset_y != 0:
+                        self.cfg.offset_y = 0
+                        self._update_window_pos()
+                    self._poll_foreground_state()
+                else:
                     self.sp_app_y.target = 0.0
                     self._start_anim()
             elif idx == 3:

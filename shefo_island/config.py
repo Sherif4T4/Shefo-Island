@@ -17,6 +17,7 @@ class ThemeColors:
     accent_soft: int  # 0xAARRGGBB
     card_bg: int      # 0xAARRGGBB
     card_border: int  # 0xAARRGGBB
+    accent2: int = 0  # optional secondary gradient color (0 = single accent)
 
 
 THEMES: List[ThemeColors] = [
@@ -28,7 +29,19 @@ THEMES: List[ThemeColors] = [
     ThemeColors("Crimson",   0xEE180A0E, 0xF4260F16, 0x2EFDA4AF, 0xFFFB7185, 0x34FB7185, 0x13FFA0B0, 0x1EFDA4AF),
     ThemeColors("Sunset",    0xEE1A120A, 0xF4281B0E, 0x2EFCD34D, 0xFFF59E0B, 0x34F59E0B, 0x13FFD080, 0x1EFCD34D),
     ThemeColors("Carbon",    0xF509090B, 0xF8121216, 0x26FFFFFF, 0xFFE4E4E7, 0x2BFFFFFF, 0x11FFFFFF, 0x18FFFFFF),
+    ThemeColors("Cyberpunk", 0xEE0B0618, 0xF5160A2B, 0x5200F0FF, 0xFFFF2E97, 0x38FF2E97, 0x16FF2E97, 0x2C00F0FF, accent2=0xFF00F0FF),
+    ThemeColors("Aurora",    0xEB07191F, 0xF30F1B33, 0x382DD4BF, 0xFF2DD4BF, 0x362DD4BF, 0x145EEAD4, 0x24818CF8, accent2=0xFF818CF8),
+    ThemeColors("Nord",      0xF01C222E, 0xF6262E3E, 0x3488C0D0, 0xFF88C0D0, 0x3488C0D0, 0x15D8DEE9, 0x2288C0D0, accent2=0xFF81A1C1),
+    ThemeColors("Sakura",    0xEE1A0D18, 0xF5291426, 0x38F9A8D4, 0xFFF472B6, 0x36F472B6, 0x14FBCFE8, 0x24F472B6, accent2=0xFFC084FC),
 ]
+
+STYLES = (
+    ("pill",    "Pill"),
+    ("notch",   "Notch"),
+    ("glass",   "Glass"),
+    ("neon",    "Neon"),
+    ("minimal", "Minimal"),
+)
 
 
 def get_theme(idx: int) -> ThemeColors:
@@ -75,7 +88,7 @@ VERTICAL_POSITIONS = (
 class AppConfig:
     theme_index: int = 0
     position: str = "top_center"
-    style: str = "pill"             # "pill" | "notch"
+    style: str = "pill"             # "pill" | "notch" | "glass" | "neon" | "minimal"
     orientation: str = "horizontal" # "horizontal" | "vertical"
     weather_city: str = ""          # empty = Auto (IP geolocation)
     show_lyrics: bool = True        # Spotify / Media live synced lyrics plugin
@@ -208,7 +221,8 @@ def load_config() -> AppConfig:
             ori = str(raw.get("orientation", "horizontal"))
             cfg.orientation = ori if ori in ("horizontal", "vertical") else "horizontal"
             sty = str(raw.get("style", "notch" if raw.get("dock_to_top", False) else "pill"))
-            cfg.style = sty if sty in ("pill", "notch") else "pill"
+            valid_styles = {s[0] for s in STYLES}
+            cfg.style = sty if sty in valid_styles else "pill"
             pos = str(raw.get("position", "top_center"))
             valid_pos = {p[0] for p in POSITIONS} | {p[0] for p in VERTICAL_POSITIONS}
             cfg.position = pos if pos in valid_pos else ("left_center" if cfg.orientation == "vertical" else "top_center")
