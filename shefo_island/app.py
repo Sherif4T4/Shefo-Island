@@ -664,9 +664,17 @@ class IslandApp:
                         self._liked_keys.discard(k)
                     user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0)
 
+                def on_ctx(ctx):
+                    if ctx.is_spotify_live:
+                        self.tel.apply_spotify_context(
+                            ctx.track_key, ctx.album, ctx.art_url,
+                            ctx.duration_sec, ctx.progress_sec, ctx.fetched_at, True,
+                        )
+                        user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0)
+
                 self.spotify.prefetch_track_state_async(
                     key, self.media.title, self.media.artist,
-                    on_save=self._save_spotify_tokens, on_ready=on_prefetch,
+                    on_save=self._save_spotify_tokens, on_ready=on_prefetch, on_context=on_ctx,
                 )
 
         if self.media.has_media and self.media.is_playing and self.media.title:
@@ -793,9 +801,11 @@ class IslandApp:
             return
 
         if self.dragging_vol:
-            px0, _, pw, _ = self.ui.get_last_pill()
-            left = px0 + 16.0 + 4.0 + 104.0 + 18.0 + 110.0 + 34.0 + 26.0
-            right = px0 + pw - 16.0 - 38.0
+            left, right = self.ui.get_last_vol_bar()
+            if right <= left:
+                px0, _, pw, _ = self.ui.get_last_pill()
+                left = px0 + 16.0 + 4.0 + 108.0 + 18.0 + 106.0 + 34.0 + 26.0
+                right = px0 + pw - 16.0 - 38.0
             frac = max(0.0, min(1.0, (dx - left) / max(10.0, right - left)))
             self.tel.set_volume(frac * 100.0)
             self._render_now()
@@ -919,7 +929,10 @@ class IslandApp:
         elif hid == "media_vol":
             self.dragging_vol = True
             user32.SetCapture(self.hwnd)
-            frac = max(0.0, min(1.0, (dx - hit.x) / max(10.0, hit.w)))
+            left, right = self.ui.get_last_vol_bar()
+            if right <= left:
+                left, right = hit.x, hit.x + hit.w
+            frac = max(0.0, min(1.0, (dx - left) / max(10.0, right - left)))
             self.tel.set_volume(frac * 100.0)
         elif hid == "app_tile" and 0 <= idx < len(self.cfg.pinned_apps):
             a = self.cfg.pinned_apps[idx]

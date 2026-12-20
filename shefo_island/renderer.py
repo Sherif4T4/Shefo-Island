@@ -170,6 +170,11 @@ class SpringVal:
         return True
 
 
+def _fmt_mmss(sec: float) -> str:
+    s = max(0, int(sec))
+    return f"{s // 60}:{s % 60:02d}"
+
+
 # ---------- Render State & Hit Testing ----------
 @dataclass
 class HitRegion:
@@ -259,6 +264,7 @@ class UiRenderer:
 
         self._hits: List[HitRegion] = []
         self._last_pill = (0.0, 0.0, 0.0, 0.0)
+        self._last_vol_bar: Tuple[float, float] = (0.0, 0.0)
         self._icon_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
         self._art_img = ctypes.c_void_p()
         self._art_ver = -1
@@ -378,6 +384,9 @@ class UiRenderer:
 
     def get_last_pill(self) -> Tuple[float, float, float, float]:
         return self._last_pill
+
+    def get_last_vol_bar(self) -> Tuple[float, float]:
+        return self._last_vol_bar
 
     def hit_test(self, dx: float, dy: float) -> Optional[HitRegion]:
         for h in self._hits:
@@ -773,13 +782,14 @@ class UiRenderer:
         pad = 10.0
 
         if st.media and st.media.has_media and st.media.is_playing:
+            media_accent = 0xFF1DB954 if st.media.is_spotify else th.accent
             show_lyr = bool(st.cfg and st.cfg.show_lyrics and st.media.lyrics.found and st.media.lyrics.current_line)
             art_sz = 28.0 if h >= 40.0 else 22.0
             ax = x + pad
             ay = cy - art_sz * 0.5
-            if not self._draw_rounded_art(g, st.media, ax, ay, art_sz, 7.0, th.accent):
-                self._fill_rrect(g, ax, ay, art_sz, art_sz, 7.0, th.accent_soft)
-                self._draw_music_icon(g, ax + art_sz * 0.5, cy, art_sz * 0.27, th.accent)
+            if not self._draw_rounded_art(g, st.media, ax, ay, art_sz, 7.0, media_accent):
+                self._fill_rrect(g, ax, ay, art_sz, art_sz, 7.0, _with_alpha(media_accent, 0.22))
+                self._draw_music_icon(g, ax + art_sz * 0.5, cy, art_sz * 0.27, media_accent)
 
             tx = ax + art_sz + 9.0
             # Right side: Pin button (sticks lyrics in notch) + live equalizer
@@ -787,7 +797,7 @@ class UiRenderer:
             pin_y = cy - 11.0
             self._add_hit(pin_x, pin_y, 22.0, 22.0, "lyrics_pin")
             hov_lp = (st.hover_id == "lyrics_pin")
-            pin_col = (0xFF30D158 if th.name == "Dark" else th.accent) if st.lyrics_pinned else (0xFFFFFFFF if hov_lp else 0x88FFFFFF)
+            pin_col = (0xFF30D158 if th.name == "Dark" else media_accent) if st.lyrics_pinned else (0xFFFFFFFF if hov_lp else 0x88FFFFFF)
             if st.lyrics_pinned or hov_lp:
                 self._fill_rrect(g, pin_x, pin_y, 22.0, 22.0, 8.0,
                                  _with_alpha(pin_col, 0.22) if st.lyrics_pinned else 0x1AFFFFFF)
@@ -804,7 +814,15 @@ class UiRenderer:
             else:
                 sub_title = f"{st.media.title} \u00b7 {st.media.artist}" if st.media.artist else st.media.title
                 self._text(g, sub_title, tx, y, tw, h, "bold", 0xFFFFFFFF, "left")
-            self._draw_equalizer(g, eq_x, cy, 15.0, 4, True, st.media.audio_peak, st.anim_time, th.accent)
+            self._draw_equalizer(g, eq_x, cy, 15.0, 4, True, st.media.audio_peak, st.anim_time, media_accent)
+            # Subtle bottom progress hairline when track duration is known
+            if st.media.duration_sec > 1.0:
+                frac = max(0.0, min(1.0, st.media.position_sec / st.media.duration_sec))
+                pb_x, pb_w, pb_y = x + 14.0, max(12.0, w - 28.0), y + h - 3.0
+                self._fill_rrect(g, pb_x, pb_y, pb_w, 2.0, 1.0, 0x1EFFFFFF)
+                fw = pb_w * frac
+                if fw > 2.0:
+                    self._fill_rrect(g, pb_x, pb_y, fw, 2.0, 1.0, _with_alpha(media_accent, 0.78))
         elif st.timer and st.timer.running:
             self._draw_clock_icon(g, x + pad + 8.0, cy, 6.8, 0xFFFF9F0A)
             lbl = ("Break" if st.timer.on_break else "Focus") if st.timer.focus_mode else "Timer"
@@ -901,19 +919,22 @@ class UiRenderer:
         if not st.media:
             return
         th = get_theme(st.cfg.theme_index if st.cfg else 0)
+        media_accent = 0xFF1DB954 if st.media.is_spotify else th.accent
         pad = 14.0
         cy = y + h * 0.5
-        if not self._draw_rounded_art(g, st.media, x + pad, cy - 26.0, 52.0, 14.0, th.accent):
-            self._fill_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, th.accent_soft)
-            self._stroke_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, _with_alpha(th.accent, 0.55), 1.0)
-            self._draw_music_icon(g, x + pad + 26.0, cy, 13.0, th.accent)
+        if not self._draw_rounded_art(g, st.media, x + pad, cy - 26.0, 52.0, 14.0, media_accent):
+            self._fill_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, _with_alpha(media_accent, 0.22))
+            self._stroke_rrect(g, x + pad, cy - 26.0, 52.0, 52.0, 14.0, _with_alpha(media_accent, 0.55), 1.0)
+            self._draw_music_icon(g, x + pad + 26.0, cy, 13.0, media_accent)
 
         tx = x + pad + 64.0
         tw = w - (pad + 64.0) - 48.0
-        self._text(g, f"NOW PLAYING \u00b7 {st.media.app_name}", tx, y + 12.0, tw, 15.0, "tiny", th.accent, "left")
+        src_label = "SPOTIFY" if st.media.is_spotify else st.media.app_name
+        self._text(g, f"NOW PLAYING \u00b7 {src_label}", tx, y + 12.0, tw, 15.0, "tiny", media_accent, "left")
         self._text(g, st.media.title, tx, y + 28.0, tw, 22.0, "title", 0xFFFFFFFF, "left")
-        self._text(g, st.media.artist, tx, y + 50.0, tw, 18.0, "sub", 0xA8EBEBF5, "left")
-        self._draw_equalizer(g, x + w - 40.0, cy, 22.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, th.accent)
+        sub = f"{st.media.artist} \u00b7 {st.media.album}" if (st.media.album and st.media.album.lower() != st.media.title.lower()) else st.media.artist
+        self._text(g, sub, tx, y + 50.0, tw, 18.0, "sub", 0xA8EBEBF5, "left")
+        self._draw_equalizer(g, x + w - 40.0, cy, 22.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, media_accent)
 
     # ---------- Expanded Panel ----------
     def _draw_expanded(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
@@ -928,9 +949,10 @@ class UiRenderer:
         self._fill_rrect(g, x + pad, top_y + 2.0, 114.0, hdr_h - 4.0, 12.0,
                          _with_alpha(st.toast.accent, 0.22) if has_net_alert else 0x16FFFFFF)
         live_m = bool(st.media and st.media.has_media and st.media.is_playing)
-        dot_col = st.toast.accent if has_net_alert else (0xFF30D158 if live_m else th.accent)
+        is_sp = bool(live_m and st.media and st.media.is_spotify)
+        dot_col = st.toast.accent if has_net_alert else (0xFF1DB954 if is_sp else (0xFF30D158 if live_m else th.accent))
         self._fill_circle(g, x + pad + 10.0, cy, 3.3, dot_col)
-        chip_txt = st.toast.title if has_net_alert else (st.media.app_name if live_m else "Shefo Island")
+        chip_txt = st.toast.title if has_net_alert else ("Spotify" if is_sp else (st.media.app_name if live_m else "Shefo Island"))
         self._text(g, chip_txt, x + pad + 18.0, top_y, 92.0, hdr_h, "smallb", 0xF2FFFFFF, "left")
 
         # Center segmented tabs
@@ -995,30 +1017,37 @@ class UiRenderer:
     def _draw_media_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
         th = get_theme(st.cfg.theme_index if st.cfg else 0)
         has = bool(st.media and st.media.has_media)
+        is_sp = bool(has and st.media and st.media.is_spotify)
+        media_accent = 0xFF1DB954 if is_sp else th.accent
         cy = y + h * 0.5
 
         # Left artwork / visualizer tile (real rounded song cover image when available!)
-        art_sz = 104.0
-        ax, ay = x + 4.0, cy - art_sz * 0.5 - 4.0
-        self._fill_rrect(g, ax - 4.0, ay - 4.0, art_sz + 8.0, art_sz + 8.0, 20.0, _with_alpha(th.accent, 0.16 if has else 0.08))
-        if not (has and self._draw_rounded_art(g, st.media, ax, ay, art_sz, 16.0, th.accent)):
+        art_sz = 108.0
+        ax, ay = x + 4.0, cy - art_sz * 0.5 - 2.0
+        self._fill_rrect(g, ax - 4.0, ay - 4.0, art_sz + 8.0, art_sz + 8.0, 20.0, _with_alpha(media_accent, 0.20 if has else 0.08))
+        if not (has and self._draw_rounded_art(g, st.media, ax, ay, art_sz, 16.0, media_accent)):
             self._fill_rrect(g, ax, ay, art_sz, art_sz, 16.0, th.card_bg)
-            self._stroke_rrect(g, ax, ay, art_sz, art_sz, 16.0, _with_alpha(th.accent, 0.45 if has else 0.14), 1.0)
+            self._stroke_rrect(g, ax, ay, art_sz, art_sz, 16.0, _with_alpha(media_accent, 0.45 if has else 0.14), 1.0)
             if has and st.media and st.media.is_playing:
-                self._draw_equalizer(g, ax + 26.0, ay + art_sz * 0.5, 44.0, 6, True, st.media.audio_peak, st.anim_time, th.accent)
+                self._draw_equalizer(g, ax + 28.0, ay + art_sz * 0.5, 44.0, 6, True, st.media.audio_peak, st.anim_time, media_accent)
             else:
-                self._draw_music_icon(g, ax + art_sz * 0.5, ay + art_sz * 0.5, 20.0, th.accent if has else 0x80FFFFFF)
+                self._draw_music_icon(g, ax + art_sz * 0.5, ay + art_sz * 0.5, 20.0, media_accent if has else 0x80FFFFFF)
 
         rx = ax + art_sz + 18.0
         rw = (x + w) - rx
 
         if has and st.media:
-            self._text(g, st.media.app_name.upper(), rx, y + 4.0, rw - 108.0, 14.0, "tiny", th.accent, "left")
-            self._text(g, st.media.title, rx, y + 18.0, rw - 108.0, 22.0, "title", 0xFFFFFFFF, "left")
-            self._text(g, st.media.artist or "Playing", rx, y + 40.0, rw - 108.0, 16.0, "sub", 0xB0EBEBF5, "left")
+            if is_sp:
+                self._fill_circle(g, rx + 3.5, y + 9.0, 3.0, 0xFF1DB954)
+                self._text(g, "SPOTIFY", rx + 11.0, y + 2.0, rw - 119.0, 14.0, "tiny", 0xFF1DB954, "left")
+            else:
+                self._text(g, st.media.app_name.upper(), rx, y + 2.0, rw - 108.0, 14.0, "tiny", media_accent, "left")
+            self._text(g, st.media.title, rx, y + 16.0, rw - 108.0, 22.0, "title", 0xFFFFFFFF, "left")
+            sub = f"{st.media.artist} \u00b7 {st.media.album}" if (st.media.album and st.media.album.lower() != st.media.title.lower()) else (st.media.artist or "Playing")
+            self._text(g, sub, rx, y + 38.0, rw - 108.0, 16.0, "sub", 0xB0EBEBF5, "left")
 
             # Media Tab Quick Actions: Like (Spotify Liked Songs) + Notch Pin (sticks media notch!) + Equalizer
-            like_x, act_y = x + w - 98.0, y + 14.0
+            like_x, act_y = x + w - 98.0, y + 12.0
             self._add_hit(like_x, act_y, 26.0, 26.0, "media_like")
             hov_lk = (st.hover_id == "media_like")
             lk_col = 0xFF1DB954 if st.media_liked else (0xFFFFFFFF if hov_lk else 0xA8FFFFFF)
@@ -1030,39 +1059,60 @@ class UiRenderer:
             mpin_x = x + w - 68.0
             self._add_hit(mpin_x, act_y, 26.0, 26.0, "lyrics_pin")
             hov_mp = (st.hover_id == "lyrics_pin")
-            mp_col = (0xFF30D158 if th.name == "Dark" else th.accent) if st.lyrics_pinned else (0xFFFFFFFF if hov_mp else 0xA8FFFFFF)
+            mp_col = (0xFF30D158 if (th.name == "Dark" and not is_sp) else media_accent) if st.lyrics_pinned else (0xFFFFFFFF if hov_mp else 0xA8FFFFFF)
             if st.lyrics_pinned or hov_mp:
                 self._fill_rrect(g, mpin_x, act_y, 26.0, 26.0, 9.0,
                                  _with_alpha(mp_col, 0.24) if st.lyrics_pinned else 0x1AFFFFFF)
             self._draw_pin_icon(g, mpin_x + 13.0, act_y + 13.0, 5.2, st.lyrics_pinned, mp_col)
 
-            self._draw_equalizer(g, x + w - 34.0, act_y + 13.0, 20.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, th.accent)
+            self._draw_equalizer(g, x + w - 34.0, act_y + 13.0, 20.0, 5, st.media.is_playing, st.media.audio_peak, st.anim_time, media_accent)
 
-            # Apple Music / Karaoke-style Bold Synced Lyrics Spotlight
+            # Apple Music / Karaoke-style Bold Synced & Scraped Lyrics Spotlight
             if st.cfg and st.cfg.show_lyrics:
-                ly_box_y = y + 58.0
-                self._fill_rrect(g, rx, ly_box_y, rw, 42.0, 11.0, 0x14FFFFFF)
-                self._stroke_rrect(g, rx, ly_box_y, rw, 42.0, 11.0, 0x1AFFFFFF, 1.0)
-                # Accent highlight bar on left edge of active lyric box
-                bar_col = 0xFF30D158 if th.name == "Dark" else th.accent
-                self._fill_rrect(g, rx + 5.0, ly_box_y + 7.0, 3.0, 28.0, 1.5, bar_col)
+                ly_box_y = y + 57.0
+                self._fill_rrect(g, rx, ly_box_y, rw, 44.0, 11.0, 0x14FFFFFF)
+                self._stroke_rrect(g, rx, ly_box_y, rw, 44.0, 11.0, 0x1AFFFFFF, 1.0)
+                bar_col = 0xFF1DB954 if is_sp else (0xFF30D158 if th.name == "Dark" else media_accent)
+                self._fill_rrect(g, rx + 5.0, ly_box_y + 7.0, 3.0, 30.0, 1.5, bar_col)
                 lyr = st.media.lyrics
                 if lyr.found and lyr.current_line:
-                    self._text(g, lyr.current_line, rx + 15.0, ly_box_y + 3.0, rw - 24.0, 21.0, "lyric", 0xFFFFFFFF, "left")
+                    badge = "SYNC" if lyr.synced else "AUTO"
+                    bw_b = 38.0
+                    bx_b = rx + rw - bw_b - 7.0
+                    self._fill_rrect(g, bx_b, ly_box_y + 6.0, bw_b, 15.0, 6.0, 0x18FFFFFF)
+                    self._text(g, badge, bx_b, ly_box_y + 6.0, bw_b, 15.0, "tiny", 0x90EBEBF5, "center")
+                    self._text(g, lyr.current_line, rx + 15.0, ly_box_y + 3.0, rw - 68.0, 21.0, "lyric", 0xFFFFFFFF, "left")
                     nxt = lyr.next_line or lyr.prev_line
                     if nxt:
-                        self._text(g, nxt, rx + 15.0, ly_box_y + 22.0, rw - 24.0, 16.0, "small", 0x7CEBEBF5, "left")
+                        self._text(g, nxt, rx + 15.0, ly_box_y + 23.0, rw - 24.0, 16.0, "small", 0x80EBEBF5, "left")
                 elif lyr.loading:
-                    self._text(g, "\u266a  Loading synced lyrics\u2026", rx + 15.0, ly_box_y, rw - 24.0, 42.0, "bold", 0x8CEBEBF5, "left")
+                    self._text(g, "\u266a  Finding lyrics\u2026", rx + 15.0, ly_box_y, rw - 24.0, 44.0, "bold", 0x8CEBEBF5, "left")
                 else:
-                    self._text(g, "\u266a  \u2022  \u2022  \u2022", rx + 15.0, ly_box_y, rw - 24.0, 42.0, "bold", 0x60EBEBF5, "left")
+                    self._text(g, "\u266a  No lyrics available", rx + 15.0, ly_box_y, rw - 24.0, 44.0, "bold", 0x62EBEBF5, "left")
+
+            # Live Track Progress Bar & MM:SS Timestamps
+            prog_y = y + 109.0
+            pb_x = rx + 36.0
+            pb_w = max(40.0, rw - 72.0)
+            pb_cy = prog_y + 8.0
+            dur = st.media.duration_sec
+            pos = max(0.0, min(dur, st.media.position_sec)) if dur > 1.0 else max(0.0, st.media.position_sec)
+            self._text(g, _fmt_mmss(pos), rx, prog_y, 34.0, 16.0, "tiny", 0x9CEBEBF5, "left")
+            self._text(g, _fmt_mmss(dur) if dur > 1.0 else "--:--", rx + rw - 34.0, prog_y, 34.0, 16.0, "tiny", 0x9CEBEBF5, "right")
+            self._fill_rrect(g, pb_x, pb_cy - 2.0, pb_w, 4.0, 2.0, 0x20FFFFFF)
+            if dur > 1.0:
+                pfw = pb_w * max(0.0, min(1.0, pos / dur))
+                if pfw > 2.0:
+                    self._fill_rrect(g, pb_x, pb_cy - 2.0, pfw, 4.0, 2.0, media_accent)
+                if st.media.is_playing:
+                    self._fill_circle(g, pb_x + pfw, pb_cy, 3.3, 0xFFFFFFFF)
         else:
             self._text(g, "MEDIA CONTROLS", rx, y + 8.0, rw, 14.0, "tiny", 0x88EBEBF5, "left")
             self._text(g, "Nothing playing right now", rx, y + 24.0, rw, 24.0, "title", 0xFFFFFFFF, "left")
-            self._text(g, "Play Spotify, YouTube, or VLC \u2014 controls, equalizer & synced lyrics work live.", rx, y + 48.0, rw, 18.0, "sub", 0x98EBEBF5, "left")
+            self._text(g, "Play Spotify, YouTube, or VLC \u2014 controls, equalizer & lyrics work live.", rx, y + 48.0, rw, 18.0, "sub", 0x98EBEBF5, "left")
 
         # Transport controls + Volume slider
-        ctl_y = y + 124.0
+        ctl_y = y + 150.0
 
         def circle_btn(cx: float, rad: float, hid: str, primary: bool):
             self._add_hit(cx - rad, ctl_y - rad, rad * 2.0, rad * 2.0, hid)
@@ -1072,7 +1122,7 @@ class UiRenderer:
 
         # Prev
         px = rx + 18.0
-        circle_btn(px, 17.0, "media_prev", False)
+        circle_btn(px, 16.0, "media_prev", False)
         self._fill_rrect(g, px - 6.0, ctl_y - 5.5, 2.2, 11.0, 1.0, 0xFFFFFFFF)
         p = ctypes.c_void_p()
         gdiplus.GdipCreatePath(0, ctypes.byref(p))
@@ -1083,23 +1133,23 @@ class UiRenderer:
         gdiplus.GdipDeletePath(p)
 
         # Play / Pause
-        plx = rx + 64.0
-        circle_btn(plx, 21.0, "media_toggle", True)
+        plx = rx + 62.0
+        circle_btn(plx, 20.0, "media_toggle", True)
         if has and st.media and st.media.is_playing:
-            self._fill_rrect(g, plx - 5.5, ctl_y - 7.0, 4.0, 14.0, 1.3, 0xFF0A0D14)
-            self._fill_rrect(g, plx + 1.5, ctl_y - 7.0, 4.0, 14.0, 1.3, 0xFF0A0D14)
+            self._fill_rrect(g, plx - 5.5, ctl_y - 6.8, 3.8, 13.6, 1.3, 0xFF0A0D14)
+            self._fill_rrect(g, plx + 1.7, ctl_y - 6.8, 3.8, 13.6, 1.3, 0xFF0A0D14)
         else:
             p2 = ctypes.c_void_p()
             gdiplus.GdipCreatePath(0, ctypes.byref(p2))
-            gdiplus.GdipAddPathLine(p2, plx - 4.5, ctl_y - 7.0, plx + 7.5, ctl_y)
-            gdiplus.GdipAddPathLine(p2, plx + 7.5, ctl_y, plx - 4.5, ctl_y + 7.0)
+            gdiplus.GdipAddPathLine(p2, plx - 4.5, ctl_y - 6.8, plx + 7.2, ctl_y)
+            gdiplus.GdipAddPathLine(p2, plx + 7.2, ctl_y, plx - 4.5, ctl_y + 6.8)
             gdiplus.GdipClosePathFigure(p2)
             gdiplus.GdipFillPath(g, self._brush(0xFF0A0D14), p2)
             gdiplus.GdipDeletePath(p2)
 
         # Next
-        nx = rx + 110.0
-        circle_btn(nx, 17.0, "media_next", False)
+        nx = rx + 106.0
+        circle_btn(nx, 16.0, "media_next", False)
         self._fill_rrect(g, nx + 4.0, ctl_y - 5.5, 2.2, 11.0, 1.0, 0xFFFFFFFF)
         p3 = ctypes.c_void_p()
         gdiplus.GdipCreatePath(0, ctypes.byref(p3))
@@ -1116,12 +1166,13 @@ class UiRenderer:
 
         bar_x = vx + 26.0
         bar_w = (x + w - 38.0) - bar_x
+        self._last_vol_bar = (bar_x, bar_x + bar_w)
         self._add_hit(bar_x - 4.0, ctl_y - 12.0, bar_w + 8.0, 24.0, "media_vol")
         self._fill_rrect(g, bar_x, ctl_y - 3.0, bar_w, 6.0, 3.0, 0x26FFFFFF)
         pct = 0.0 if st.muted else max(0.0, min(100.0, st.volume_pct))
         vw = bar_w * pct / 100.0
         if vw > 1.0:
-            self._fill_rrect(g, bar_x, ctl_y - 3.0, vw, 6.0, 3.0, th.accent)
+            self._fill_rrect(g, bar_x, ctl_y - 3.0, vw, 6.0, 3.0, media_accent)
         self._fill_circle(g, bar_x + vw, ctl_y, 5.0, 0xFFFFFFFF)
         self._text(g, f"{round(pct)}%", x + w - 36.0, ctl_y - 10.0, 36.0, 20.0, "smallb", 0xC8FFFFFF, "right")
 

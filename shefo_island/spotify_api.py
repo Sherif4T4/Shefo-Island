@@ -3,14 +3,73 @@ import base64
 import hashlib
 import http.server
 import json
+import re
 import secrets
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
+
+
+@dataclass
+class SpotifyTrackContext:
+    track_key: str
+    track_id: str = ""
+    liked: bool = False
+    is_spotify_live: bool = False
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    art_url: str = ""
+    duration_sec: float = 0.0
+    progress_sec: float = -1.0
+    is_playing: bool = False
+    fetched_at: float = 0.0
+
+
+def _norm_cmp(s: str) -> str:
+    if not s:
+        return ""
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+
+def _token_set(s: str) -> set:
+    if not s:
+        return set()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return {t for t in re.findall(r"[a-z0-9]+", s.lower()) if t}
+
+
+def _matches_smtc(sp_title: str, sp_artist: str, smtc_title: str, smtc_artist: str) -> bool:
+    nt_sp = _norm_cmp(sp_title)
+    nt_sm = _norm_cmp(smtc_title)
+    if not nt_sp or not nt_sm:
+        return False
+    title_exact = (nt_sp == nt_sm)
+    title_match = title_exact or (len(nt_sp) >= 3 and nt_sp in nt_sm) or (len(nt_sm) >= 3 and nt_sm in nt_sp)
+    if not title_match:
+        t1 = _token_set(sp_title)
+        t2 = _token_set(smtc_title)
+        if not t1 or not t2:
+            return False
+        overlap = len(t1 & t2) / max(1, min(len(t1), len(t2)))
+        if overlap < 0.7:
+            return False
+    if smtc_artist:
+        a_sp = _token_set(sp_artist)
+        a_sm = _token_set(smtc_artist)
+        if a_sp and a_sm:
+            if not (a_sp & a_sm) and _norm_cmp(sp_artist) not in _norm_cmp(smtc_artist) and _norm_cmp(smtc_artist) not in _norm_cmp(sp_artist):
+                return title_exact and len(nt_sp) >= 8
+    return True
 
 REDIRECT_URI = "http://127.0.0.1:8889/callback"
 SCOPES = "user-library-modify user-library-read user-read-currently-playing user-read-playback-state"
@@ -183,7 +242,8 @@ class SpotifyClient:
 
     def prefetch_track_state_async(self, track_key: str, fallback_title: str = "", fallback_artist: str = "",
                                    on_save: Optional[Callable[[], None]] = None,
-                                   on_ready: Optional[Callable[[str, bool], None]] = None) -> None:
+                                   on_ready: Optional[Callable[[str, bool], None]] = None,
+                                   on_context: Optional[Callable[[SpotifyTrackContext], None]] = None) -> None:
         if not self.is_connected() or not track_key:
             return
         with self._lock:
@@ -196,18 +256,63 @@ class SpotifyClient:
         def worker():
             if not self._ensure_token(on_save):
                 return
-            tid = self._resolve_track_id(fallback_title, fallback_artist)
+            ctx = SpotifyTrackContext(track_key=track_key)
+            tid = ""
+            code, cur = self._api_request("GET", "/me/player/currently-playing")
+            fetched_at = time.monotonic()
+            if code == 200 and cur and isinstance(cur.get("item"), dict) and cur["item"].get("id"):
+                item = cur["item"]
+                sp_title = str(item.get("name") or "")
+                sp_artists = ", ".join(str(a.get("name") or "") for a in (item.get("artists") or []) if a.get("name"))
+                album_obj = item.get("album") or {}
+                album_name = str(album_obj.get("name") or "")
+                images = album_obj.get("images") or []
+                art_url = ""
+                for im in images:
+                    w = int(im.get("width") or 0)
+                    if 200 <= w <= 400 and im.get("url"):
+                        art_url = str(im["url"])
+                        break
+                if not art_url and images and images[0].get("url"):
+                    art_url = str(images[0]["url"])
+
+                if not fallback_title or _matches_smtc(sp_title, sp_artists, fallback_title, fallback_artist):
+                    tid = str(item["id"])
+                    ctx.track_id = tid
+                    ctx.is_spotify_live = True
+                    ctx.title = sp_title
+                    ctx.artist = sp_artists
+                    ctx.album = album_name
+                    ctx.art_url = art_url
+                    ctx.duration_sec = float(item.get("duration_ms") or 0) / 1000.0
+                    ctx.progress_sec = float(cur.get("progress_ms") or 0) / 1000.0
+                    ctx.is_playing = bool(cur.get("is_playing"))
+                    ctx.fetched_at = fetched_at
+
+            if not tid and fallback_title:
+                q = f"{fallback_artist} {fallback_title}".strip()
+                code2, srch = self._api_request("GET", f"/search?q={urllib.parse.quote(q)}&type=track&limit=1")
+                if code2 == 200 and srch:
+                    items = (srch.get("tracks") or {}).get("items") or []
+                    if items and items[0].get("id"):
+                        tid = str(items[0]["id"])
+                        ctx.track_id = tid
+
             if not tid:
                 return
+
             uri_q = urllib.parse.quote(f"spotify:track:{tid}", safe="")
             c_chk, res_chk = self._api_request("GET", f"/me/library/contains?uris={uri_q}")
             liked = bool(c_chk == 200 and isinstance(res_chk, list) and res_chk and res_chk[0])
+            ctx.liked = liked
             with self._lock:
                 if self._track_cache_key == track_key:
                     self._cached_track_id = tid
                     self._cached_liked = liked
             if on_ready:
                 on_ready(track_key, liked)
+            if on_context:
+                on_context(ctx)
 
         threading.Thread(target=worker, daemon=True).start()
 

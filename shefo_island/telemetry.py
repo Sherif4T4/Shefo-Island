@@ -2,17 +2,19 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
+import html.parser
 import json
 import os
 import re
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import winreg
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 # ---------- Low-level Windows COM & Win32 helpers ----------
@@ -208,6 +210,7 @@ class LyricsState:
     loading: bool = False
     found: bool = False
     synced: bool = False
+    source: str = ""
     prev_line: str = ""
     current_line: str = ""
     next_line: str = ""
@@ -219,7 +222,9 @@ class MediaState:
     is_playing: bool = False
     title: str = ""
     artist: str = ""
+    album: str = ""
     app_name: str = ""
+    is_spotify: bool = False
     audio_peak: float = 0.0
     position_sec: float = 0.0
     duration_sec: float = 0.0
@@ -340,7 +345,8 @@ class TelemetryManager:
         self._start_smtc_worker()
 
         self._lyrics_lock = threading.Lock()
-        self._lyrics_cache: dict = {}  # key -> (synced_bool, List[(sec, line)])
+        # key -> (synced_bool, source_str, lines[(sec, text)], raw_plain[(text, after_break)]|None, paced_dur, failed_at)
+        self._lyrics_cache: dict = {}
         self._lyrics_fetching: set = set()
         self._lyrics_track_key = ""
         self._lyrics_elapsed = 0.0
@@ -349,9 +355,10 @@ class TelemetryManager:
         self._smtc_last_tl_upd = -1.0
 
         self._art_lock = threading.Lock()
-        self._art_cache: dict = {}     # key -> local file path
+        self._art_cache: dict = {}     # key -> (local_file_path, ver, failed_at)
         self._art_fetching: set = set()
         self._art_ver_counter = 100
+        self._spotify_meta: Dict[str, dict] = {}  # key -> {album, art_url, duration_sec, is_spotify}
 
     def _init_audio(self) -> None:
         p_enum = ctypes.c_void_p()
@@ -554,12 +561,26 @@ class TelemetryManager:
             ms.has_media = True
             ms.is_playing = bool(smtc.get("playing", False))
             ms.app_name = self._friendly_smtc_app(str(smtc.get("app", "")))
+            ms.is_spotify = (ms.app_name.lower() == "spotify")
             ms.title = str(smtc.get("title", "")).strip()
             ms.artist = str(smtc.get("artist", "")).strip()
             dur = float(smtc.get("dur", 0.0) or 0.0)
             raw_pos = float(smtc.get("pos", 0.0) or 0.0)
             tl_upd = float(smtc.get("tl_upd", 0.0) or 0.0)
             ms.duration_sec = max(0.0, dur)
+
+            key = f"{ms.artist}|{ms.title}".lower()
+            with self._art_lock:
+                sp = self._spotify_meta.get(key)
+            if sp and sp.get("is_spotify"):
+                ms.is_spotify = True
+                ms.app_name = "Spotify"
+                if sp.get("album"):
+                    ms.album = str(sp["album"])
+                sp_dur = float(sp.get("duration_sec", 0.0) or 0.0)
+                if sp_dur > 1.0 and ms.duration_sec <= 1.0:
+                    ms.duration_sec = sp_dur
+
             ms.art_ver = int(smtc.get("art_ver", 0) or 0)
             ap = str(smtc.get("art", "") or "")
             if ap and os.path.exists(ap):
@@ -588,6 +609,53 @@ class TelemetryManager:
         return " ".join(s.split()).strip()
 
     @staticmethod
+    def _norm_tokens(s: str) -> set:
+        if not s:
+            return set()
+        s = unicodedata.normalize("NFKD", s)
+        s = "".join(ch for ch in s if not unicodedata.combining(ch))
+        return {t for t in re.findall(r"[a-z0-9]+", s.lower()) if t}
+
+    @classmethod
+    def _match_score(cls, cand_artist: str, cand_title: str, want_artist: str, want_title: str,
+                     cand_dur: float = 0.0, want_dur: float = 0.0) -> float:
+        wt = cls._norm_tokens(want_title)
+        ct = cls._norm_tokens(cand_title)
+        if not wt or not ct:
+            return -1.0
+        t_inter = len(wt & ct)
+        if t_inter == 0:
+            return -1.0
+        t_recall = t_inter / len(wt)
+        t_prec = t_inter / len(ct)
+        t_score = 0.65 * t_recall + 0.35 * t_prec
+
+        wa = cls._norm_tokens(want_artist)
+        ca = cls._norm_tokens(cand_artist)
+        if wa:
+            if not ca:
+                return -1.0
+            a_inter = len(wa & ca)
+            if a_inter == 0:
+                return -1.0
+            a_recall = a_inter / len(wa)
+            a_prec = a_inter / len(ca)
+            a_score = 0.7 * a_recall + 0.3 * a_prec
+            score = 0.55 * t_score + 0.45 * a_score
+        else:
+            score = t_score
+
+        if cand_dur > 1.0 and want_dur > 1.0:
+            diff = abs(cand_dur - want_dur)
+            if diff <= 4.0:
+                score += 0.15
+            elif diff <= 10.0:
+                score += 0.06
+            elif diff > 45.0:
+                score -= 0.18
+        return score
+
+    @staticmethod
     def _parse_lrc(lrc_text: str) -> List[Tuple[float, str]]:
         lines: List[Tuple[float, str]] = []
         pat = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
@@ -607,54 +675,376 @@ class TelemetryManager:
         lines.sort(key=lambda x: x[0])
         return lines
 
-    def _fetch_lyrics_async(self, key: str, artist: str, title: str) -> None:
+    @staticmethod
+    def _clean_plain_lyrics(text: str) -> List[Tuple[str, bool]]:
+        out: List[Tuple[str, bool]] = []
+        pending_break = False
+        sec_pat = re.compile(r"^[\[\(]\s*(?:verse|chorus|pre[- ]?chorus|post[- ]?chorus|bridge|outro|intro|hook|refrain|interlude|instrumental|break|solo|part)[^\]\)]*[\]\)]\s*$", re.I)
+        boiler_pat = re.compile(r"(?:^\d*\s*contributors?|you might also like|translations?\s*$|embed\s*$|lyrics\s*$)", re.I)
+        for raw in text.splitlines():
+            ln = " ".join(raw.split()).strip()
+            if not ln:
+                if out:
+                    pending_break = True
+                continue
+            if sec_pat.match(ln) or (ln.startswith("[") and ln.endswith("]") and len(ln) <= 48):
+                if out:
+                    pending_break = True
+                continue
+            if boiler_pat.search(ln) and len(ln) <= 60:
+                continue
+            if ln.endswith("Embed"):
+                ln = re.sub(r"\d*Embed$", "", ln).strip()
+                if not ln:
+                    continue
+            if ln.lower().startswith("paroles de la chanson "):
+                continue
+            out.append((ln, pending_break))
+            pending_break = False
+        return out
+
+    @staticmethod
+    def _pace_plain_lyrics(raw_plain: List[Tuple[str, bool]], duration_sec: float) -> List[Tuple[float, str]]:
+        if not raw_plain:
+            return []
+        dur = duration_sec if duration_sec > 20.0 else 210.0
+        intro = min(14.0, max(4.0, dur * 0.065))
+        outro = max(intro + 20.0, dur * 0.92)
+        span = max(10.0, outro - intro)
+        weights = [max(14.0, float(len(txt))) + (18.0 if brk else 0.0) for txt, brk in raw_plain]
+        total_w = sum(weights) or 1.0
+        res: List[Tuple[float, str]] = []
+        acc = 0.0
+        for i, (txt, brk) in enumerate(raw_plain):
+            if i > 0 and brk:
+                acc += 18.0
+            ts = intro + (acc / total_w) * span
+            res.append((round(ts, 2), txt))
+            acc += max(14.0, float(len(txt)))
+        return res
+
+    @staticmethod
+    def _lyrics_cache_path(key: str) -> str:
+        cache_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland", "lyrics_cache")
+        h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+        return os.path.join(cache_dir, f"{h}.json")
+
+    def apply_spotify_context(self, key: str, album: str, art_url: str, duration_sec: float,
+                              progress_sec: float, fetched_at: float, is_spotify: bool) -> None:
+        if not key or not is_spotify:
+            return
+        with self._art_lock:
+            self._spotify_meta[key] = {
+                "album": album,
+                "art_url": art_url,
+                "duration_sec": duration_sec,
+                "is_spotify": True,
+            }
+
+        # Re-anchor playback clock & re-pace plain lyrics if real Spotify duration arrived
+        if key == self._lyrics_track_key:
+            if progress_sec >= 0.0:
+                extra = max(0.0, time.monotonic() - fetched_at)
+                est = progress_sec + extra
+                if duration_sec > 1.0:
+                    est = min(duration_sec, est)
+                self._lyrics_elapsed = est
+            if duration_sec > 1.0:
+                with self._lyrics_lock:
+                    cached = self._lyrics_cache.get(key)
+                    if cached and not cached[0] and cached[3] and abs(cached[4] - duration_sec) > 5.0:
+                        new_lines = self._pace_plain_lyrics(cached[3], duration_sec)
+                        self._lyrics_cache[key] = (False, cached[1], new_lines, cached[3], duration_sec, 0.0)
+
+        if not art_url:
+            return
+        art_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland", "art_cache")
+        h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+        sp_path = os.path.join(art_dir, f"{h}_sp.jpg")
+        if os.path.exists(sp_path) and os.path.getsize(sp_path) > 512:
+            with self._art_lock:
+                self._art_ver_counter += 1
+                self._art_cache[key] = (sp_path, self._art_ver_counter, 0.0)
+            return
+
+        def dl_worker():
+            try:
+                req = urllib.request.Request(art_url, headers={"User-Agent": "ShefoIsland/1.0"})
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    img_bytes = resp.read()
+                if len(img_bytes) > 512:
+                    os.makedirs(art_dir, exist_ok=True)
+                    with open(sp_path, "wb") as f:
+                        f.write(img_bytes)
+                    with self._art_lock:
+                        self._art_ver_counter += 1
+                        self._art_cache[key] = (sp_path, self._art_ver_counter, 0.0)
+            except Exception:
+                pass
+
+        threading.Thread(target=dl_worker, daemon=True).start()
+
+    def _fetch_lyrics_async(self, key: str, artist: str, title: str, duration_sec: float = 0.0) -> None:
+        ua_browser = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ua_app = "ShefoIsland/1.0 (https://github.com/Sherif4T4/Shefo-Island)"
+
+        class _GeniusParser(html.parser.HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.in_lyrics = 0
+                self.skip_depth = 0
+                self.chunks: List[str] = []
+
+            def handle_starttag(self, tag, attrs):
+                ad = dict(attrs)
+                if self.in_lyrics > 0:
+                    self.in_lyrics += 1
+                    if self.skip_depth > 0:
+                        self.skip_depth += 1
+                    elif ad.get("data-exclude-from-selection") == "true" or "LyricsHeader" in (ad.get("class") or ""):
+                        self.skip_depth = 1
+                    elif tag == "br" and self.skip_depth == 0:
+                        self.chunks.append("\n")
+                elif tag == "div" and ad.get("data-lyrics-container") == "true":
+                    self.in_lyrics = 1
+
+            def handle_endtag(self, tag):
+                if self.in_lyrics > 0:
+                    if self.skip_depth > 0:
+                        self.skip_depth -= 1
+                    self.in_lyrics -= 1
+                    if self.in_lyrics == 0:
+                        self.chunks.append("\n")
+
+            def handle_data(self, data):
+                if self.in_lyrics > 0 and self.skip_depth == 0:
+                    self.chunks.append(data)
+
         def worker():
             clean_t = self._clean_track_text(title)
             clean_a = self._clean_track_text(artist)
-            # If YouTube title has "Artist - Track", split it
             if (not clean_a or clean_a.lower() in ("browser", "youtube", "youtube music")) and " - " in clean_t:
                 p1, p2 = clean_t.split(" - ", 1)
                 clean_a, clean_t = p1.strip(), p2.strip()
 
-            synced = False
-            parsed: List[Tuple[float, str]] = []
-            try:
-                urls = []
-                if clean_a and clean_t:
-                    urls.append(
-                        "https://lrclib.net/api/get?"
-                        f"artist_name={urllib.parse.quote(clean_a)}&track_name={urllib.parse.quote(clean_t)}"
-                    )
-                q = f"{clean_a} {clean_t}".strip() or title
-                urls.append(f"https://lrclib.net/api/search?q={urllib.parse.quote(q)}")
+            q_clean_a = " ".join(re.sub(r"[^\w\s]", " ", clean_a).split())
+            q_clean_t = " ".join(re.sub(r"[^\w\s]", " ", clean_t).split())
+            q_str = f"{q_clean_a} {q_clean_t}".strip() or title
 
-                for url in urls:
+            disk_path = self._lyrics_cache_path(key)
+            synced = False
+            source = ""
+            parsed: List[Tuple[float, str]] = []
+            raw_plain: Optional[List[Tuple[str, bool]]] = None
+            lrclib_plain_backup: Optional[List[Tuple[str, bool]]] = None
+            from_disk = False
+
+            try:
+                # Stage 0: Local disk cache
+                if os.path.exists(disk_path) and os.path.getsize(disk_path) > 10:
                     try:
-                        req = urllib.request.Request(url, headers={"User-Agent": "ShefoIsland/1.0 (https://github.com/Sherif4T4/Shefo-Island)"})
-                        with urllib.request.urlopen(req, timeout=5) as resp:
-                            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                        item = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
-                        if not item:
-                            continue
-                        if item.get("syncedLyrics"):
-                            parsed = self._parse_lrc(str(item["syncedLyrics"]))
-                            if parsed:
-                                synced = True
-                                break
-                        if item.get("plainLyrics") and not parsed:
-                            raw_lines = [ln.strip() for ln in str(item["plainLyrics"]).splitlines() if ln.strip()]
-                            parsed = [(i * 4.2, ln) for i, ln in enumerate(raw_lines)]
-                            if parsed:
-                                synced = False
-                                break
+                        with open(disk_path, "r", encoding="utf-8") as f:
+                            cj = json.load(f)
+                        if cj.get("synced") and cj.get("lrc"):
+                            parsed = [(float(p[0]), str(p[1])) for p in cj["lrc"]]
+                            synced = True
+                            source = str(cj.get("source") or "Synced")
+                            from_disk = True
+                        elif cj.get("plain"):
+                            raw_plain = [(str(p[0]), bool(p[1])) for p in cj["plain"]]
+                            parsed = self._pace_plain_lyrics(raw_plain, duration_sec)
+                            synced = False
+                            source = str(cj.get("source") or "Auto")
+                            from_disk = True
                     except Exception:
-                        continue
+                        pass
+
+                # Stage 1: LRCLIB (exact get + scored punctuation-normalized search)
+                if not parsed:
+                    if clean_a and clean_t:
+                        try:
+                            url = (
+                                "https://lrclib.net/api/get?"
+                                f"artist_name={urllib.parse.quote(clean_a)}&track_name={urllib.parse.quote(clean_t)}"
+                            )
+                            req = urllib.request.Request(url, headers={"User-Agent": ua_app})
+                            with urllib.request.urlopen(req, timeout=4.5) as resp:
+                                item = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                            if isinstance(item, dict):
+                                if item.get("syncedLyrics"):
+                                    lrc = self._parse_lrc(str(item["syncedLyrics"]))
+                                    if lrc:
+                                        parsed, synced, source = lrc, True, "Synced"
+                                elif item.get("plainLyrics") and not lrclib_plain_backup:
+                                    pl = self._clean_plain_lyrics(str(item["plainLyrics"]))
+                                    if len(pl) >= 3:
+                                        lrclib_plain_backup = pl
+                        except Exception:
+                            pass
+
+                if not parsed:
+                    try:
+                        url = f"https://lrclib.net/api/search?q={urllib.parse.quote(q_str)}"
+                        req = urllib.request.Request(url, headers={"User-Agent": ua_app})
+                        with urllib.request.urlopen(req, timeout=4.5) as resp:
+                            arr = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                        if isinstance(arr, list):
+                            best_sync = (-1.0, None)
+                            best_plain = (-1.0, None)
+                            for item in arr[:8]:
+                                if not isinstance(item, dict):
+                                    continue
+                                sc = self._match_score(
+                                    str(item.get("artistName") or ""),
+                                    str(item.get("trackName") or ""),
+                                    clean_a, clean_t,
+                                    float(item.get("duration") or 0.0), duration_sec,
+                                )
+                                if sc < 0.45:
+                                    continue
+                                if item.get("syncedLyrics") and sc > best_sync[0]:
+                                    lrc = self._parse_lrc(str(item["syncedLyrics"]))
+                                    if lrc:
+                                        best_sync = (sc, lrc)
+                                elif item.get("plainLyrics") and sc > best_plain[0]:
+                                    pl = self._clean_plain_lyrics(str(item["plainLyrics"]))
+                                    if len(pl) >= 3:
+                                        best_plain = (sc, pl)
+                            if best_sync[1]:
+                                parsed, synced, source = best_sync[1], True, "Synced"
+                            elif best_plain[1] and not lrclib_plain_backup:
+                                lrclib_plain_backup = best_plain[1]
+                    except Exception:
+                        pass
+
+                # Stage 2: NetEase Cloud Music (synced LRC fallback)
+                if not parsed:
+                    try:
+                        ndata = urllib.parse.urlencode({"s": q_str, "type": 1, "limit": 5}).encode("utf-8")
+                        nreq = urllib.request.Request(
+                            "https://music.163.com/api/cloudsearch/pc",
+                            data=ndata,
+                            headers={"User-Agent": ua_browser, "Referer": "https://music.163.com/"},
+                        )
+                        with urllib.request.urlopen(nreq, timeout=4.5) as resp:
+                            nd = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                        songs = (nd.get("result") or {}).get("songs") or []
+                        best_sid = None
+                        best_sc = 0.64
+                        for s in songs[:5]:
+                            s_art = ", ".join(str(a.get("name") or "") for a in (s.get("ar") or []) if a.get("name"))
+                            s_tit = str(s.get("name") or "")
+                            s_dur = float(s.get("dt") or 0.0) / 1000.0
+                            sc = self._match_score(s_art, s_tit, clean_a, clean_t, s_dur, duration_sec)
+                            if sc > best_sc and s.get("id"):
+                                best_sc = sc
+                                best_sid = s["id"]
+                        if best_sid:
+                            lreq = urllib.request.Request(
+                                f"https://music.163.com/api/song/lyric?id={best_sid}&lv=1&kv=1&tv=-1",
+                                headers={"User-Agent": ua_browser, "Referer": "https://music.163.com/"},
+                            )
+                            with urllib.request.urlopen(lreq, timeout=4.5) as lresp:
+                                ld = json.loads(lresp.read().decode("utf-8", errors="ignore"))
+                            lrc_raw = (ld.get("lrc") or {}).get("lyric") or ""
+                            if lrc_raw:
+                                lrc = self._parse_lrc(str(lrc_raw))
+                                filtered = [(t, tx) for t, tx in lrc if not re.match(r"^(?:作词|作曲|编曲|混音|制作人|母带)\s*[:：]", tx)]
+                                if len(filtered) >= 4:
+                                    parsed, synced, source = filtered, True, "Synced"
+                    except Exception:
+                        pass
+
+                # Stage 3: Genius public scraper (stdlib HTMLParser)
+                if not parsed:
+                    try:
+                        gq = urllib.parse.urlencode({"q": q_str})
+                        greq = urllib.request.Request(
+                            f"https://genius.com/api/search/multi?{gq}",
+                            headers={"User-Agent": ua_browser},
+                        )
+                        with urllib.request.urlopen(greq, timeout=5.5) as gresp:
+                            gd = json.loads(gresp.read().decode("utf-8", errors="ignore"))
+                        best_url = ""
+                        best_sc = 0.49
+                        skip_artists = ("genius english translations", "genius romanizations", "genius traducciones", "genius deutsch", "genius francais")
+                        for sec in gd.get("response", {}).get("sections", []):
+                            if sec.get("type") not in ("top_hit", "song"):
+                                continue
+                            for h in sec.get("hits", []):
+                                res = h.get("result") or {}
+                                if not res.get("url") or res.get("_type", "song") != "song":
+                                    continue
+                                g_art = str(res.get("artist_names") or "")
+                                if any(sk in g_art.lower() for sk in skip_artists):
+                                    continue
+                                g_tit = str(res.get("title") or "")
+                                sc = self._match_score(g_art, g_tit, clean_a, clean_t)
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    best_url = str(res["url"])
+                        if best_url:
+                            preq = urllib.request.Request(best_url, headers={"User-Agent": ua_browser})
+                            with urllib.request.urlopen(preq, timeout=5.5) as presp:
+                                page_html = presp.read().decode("utf-8", errors="ignore")
+                            gp = _GeniusParser()
+                            gp.feed(page_html)
+                            pl = self._clean_plain_lyrics("".join(gp.chunks))
+                            if len(pl) >= 3:
+                                raw_plain = pl
+                                parsed = self._pace_plain_lyrics(pl, duration_sec)
+                                synced, source = False, "Auto"
+                    except Exception:
+                        pass
+
+                # Stage 4: LRCLIB plainLyrics backup / Lyrics.ovh fallback
+                if not parsed and lrclib_plain_backup:
+                    raw_plain = lrclib_plain_backup
+                    parsed = self._pace_plain_lyrics(lrclib_plain_backup, duration_sec)
+                    synced, source = False, "Auto"
+
+                if not parsed and clean_a and clean_t:
+                    try:
+                        a_q = urllib.parse.quote(clean_a.strip("."))
+                        t_q = urllib.parse.quote(clean_t)
+                        oreq = urllib.request.Request(
+                            f"https://api.lyrics.ovh/v1/{a_q}/{t_q}",
+                            headers={"User-Agent": ua_browser},
+                        )
+                        with urllib.request.urlopen(oreq, timeout=4.0) as oresp:
+                            od = json.loads(oresp.read().decode("utf-8", errors="ignore"))
+                        olyr = str(od.get("lyrics") or "").strip()
+                        if olyr:
+                            pl = self._clean_plain_lyrics(olyr)
+                            if len(pl) >= 3:
+                                raw_plain = pl
+                                parsed = self._pace_plain_lyrics(pl, duration_sec)
+                                synced, source = False, "Auto"
+                    except Exception:
+                        pass
+
+                # Persist found lyrics to disk cache for instant reload
+                if parsed and not from_disk:
+                    try:
+                        os.makedirs(os.path.dirname(disk_path), exist_ok=True)
+                        payload = {
+                            "synced": synced,
+                            "source": source,
+                            "lrc": [[round(t, 2), tx] for t, tx in parsed] if synced else [],
+                            "plain": [[tx, brk] for tx, brk in (raw_plain or [])],
+                        }
+                        with open(disk_path, "w", encoding="utf-8") as f:
+                            json.dump(payload, f, ensure_ascii=False)
+                    except Exception:
+                        pass
             finally:
+                paced_dur = duration_sec if duration_sec > 20.0 else 210.0
+                failed_at = 0.0 if parsed else time.monotonic()
                 with self._lyrics_lock:
                     self._lyrics_fetching.discard(key)
-                    if len(self._lyrics_cache) >= 30:
+                    if len(self._lyrics_cache) >= 40:
                         self._lyrics_cache.pop(next(iter(self._lyrics_cache)))
-                    self._lyrics_cache[key] = (synced, parsed)
+                    self._lyrics_cache[key] = (synced, source, parsed, raw_plain, paced_dur, failed_at)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -664,6 +1054,7 @@ class TelemetryManager:
         key = f"{ms.artist}|{ms.title}".lower()
         art_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ShefoIsland", "art_cache")
         h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+        sp_disk_path = os.path.join(art_dir, f"{h}_sp.jpg")
         disk_path = os.path.join(art_dir, f"{h}.jpg")
 
         with self._art_lock:
@@ -674,10 +1065,16 @@ class TelemetryManager:
                     ms.art_path = path
                     ms.art_ver = ver
                     return
-                # Retry failed lookups after 12 seconds instead of caching failure forever
                 if failed_at > 0 and (time.monotonic() - failed_at) < 12.0:
                     return
-            # Instant load if already cached on disk from a previous session!
+            # Prefer persisted official Spotify cover art first
+            if os.path.exists(sp_disk_path) and os.path.getsize(sp_disk_path) > 512:
+                self._art_ver_counter += 1
+                ver = self._art_ver_counter
+                self._art_cache[key] = (sp_disk_path, ver, 0.0)
+                ms.art_path = sp_disk_path
+                ms.art_ver = ver
+                return
             if os.path.exists(disk_path) and os.path.getsize(disk_path) > 512:
                 self._art_ver_counter += 1
                 ver = self._art_ver_counter
@@ -699,28 +1096,41 @@ class TelemetryManager:
                 q = " ".join(q_raw.split())
                 art_url = ""
 
-                # 1. Deezer public search (great coverage for indie/Spotify tracks)
+                # 1. Deezer public search with strict artist+title scoring
                 try:
-                    durl = f"https://api.deezer.com/search?q={urllib.parse.quote(q)}&limit=1"
+                    durl = f"https://api.deezer.com/search?q={urllib.parse.quote(q)}&limit=5"
                     req = urllib.request.Request(durl, headers={"User-Agent": "ShefoIsland/1.0"})
                     with urllib.request.urlopen(req, timeout=6) as resp:
                         ddata = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                    items = ddata.get("data") or []
-                    if items and items[0].get("album"):
-                        art_url = str(items[0]["album"].get("cover_medium") or items[0]["album"].get("cover") or "")
+                    best_sc = 0.34
+                    for item in (ddata.get("data") or []):
+                        c_art = str((item.get("artist") or {}).get("name") or "")
+                        c_tit = str(item.get("title") or "")
+                        sc = self._match_score(c_art, c_tit, clean_a, clean_t)
+                        alb = item.get("album") or {}
+                        cand_url = str(alb.get("cover_medium") or alb.get("cover") or "")
+                        if sc > best_sc and cand_url:
+                            best_sc = sc
+                            art_url = cand_url
                 except Exception:
                     pass
 
-                # 2. iTunes Search fallback
+                # 2. iTunes Search fallback with strict scoring
                 if not art_url:
                     try:
-                        iurl = f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}&entity=song&limit=1"
+                        iurl = f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}&entity=song&limit=5"
                         req = urllib.request.Request(iurl, headers={"User-Agent": "ShefoIsland/1.0"})
                         with urllib.request.urlopen(req, timeout=6) as resp:
                             idata = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                        results = idata.get("results") or []
-                        if results:
-                            art_url = str(results[0].get("artworkUrl100") or "").replace("100x100", "300x300")
+                        best_sc = 0.34
+                        for res in (idata.get("results") or []):
+                            c_art = str(res.get("artistName") or "")
+                            c_tit = str(res.get("trackName") or "")
+                            sc = self._match_score(c_art, c_tit, clean_a, clean_t)
+                            cand_url = str(res.get("artworkUrl100") or "").replace("100x100", "300x300")
+                            if sc > best_sc and cand_url:
+                                best_sc = sc
+                                art_url = cand_url
                     except Exception:
                         pass
 
@@ -738,8 +1148,11 @@ class TelemetryManager:
             finally:
                 with self._art_lock:
                     self._art_fetching.discard(key)
-                    self._art_ver_counter += 1
-                    self._art_cache[key] = (saved_path, self._art_ver_counter, 0.0 if saved_path else time.monotonic())
+                    # Don't overwrite a Spotify official cover that arrived while Deezer/iTunes was running
+                    cur = self._art_cache.get(key)
+                    if not (cur and cur[0] and cur[0].endswith("_sp.jpg")):
+                        self._art_ver_counter += 1
+                        self._art_cache[key] = (saved_path, self._art_ver_counter, 0.0 if saved_path else time.monotonic())
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -764,7 +1177,6 @@ class TelemetryManager:
             else:
                 self._lyrics_elapsed = 0.0
         else:
-            # Only re-anchor when SMTC actually reports a NEW seek/timeline update (never reset on frozen pos!)
             pos_changed = (raw_pos >= 0.0 and (abs(raw_pos - self._smtc_last_raw_pos) > 0.5 or
                                                (tl_upd > 1_000_000_000 and abs(tl_upd - self._smtc_last_tl_upd) > 0.5)))
             if pos_changed:
@@ -780,16 +1192,18 @@ class TelemetryManager:
         with self._lyrics_lock:
             cached = self._lyrics_cache.get(key)
             fetching = key in self._lyrics_fetching
+            if cached is not None and not cached[2] and cached[5] > 0.0 and (now - cached[5]) >= 60.0 and not fetching:
+                cached = None
             if cached is None and not fetching:
                 self._lyrics_fetching.add(key)
-                self._fetch_lyrics_async(key, ms.artist, ms.title)
+                self._fetch_lyrics_async(key, ms.artist, ms.title, ms.duration_sec)
                 fetching = True
 
         if cached is None:
             ms.lyrics = LyricsState(track_key=key, loading=fetching)
             return
 
-        synced, lines = cached
+        synced, source, lines, _raw_plain, _paced_dur, _failed_at = cached
         if not lines:
             ms.lyrics = LyricsState(track_key=key, loading=False, found=False)
             return
@@ -806,7 +1220,7 @@ class TelemetryManager:
         cur_l = lines[idx][1]
         next_l = lines[idx + 1][1] if idx + 1 < len(lines) else ""
         ms.lyrics = LyricsState(
-            track_key=key, loading=False, found=True, synced=synced,
+            track_key=key, loading=False, found=True, synced=synced, source=source,
             prev_line=prev_l, current_line=cur_l, next_line=next_l,
         )
 
