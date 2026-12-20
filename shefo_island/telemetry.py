@@ -45,6 +45,21 @@ iphlpapi.IcmpSendEcho.argtypes = [
 ]
 iphlpapi.IcmpSendEcho.restype = ctypes.c_uint32
 
+user32.GetForegroundWindow.restype = ctypes.c_void_p
+user32.GetDesktopWindow.restype = ctypes.c_void_p
+user32.GetShellWindow.restype = ctypes.c_void_p
+user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.RECT)]
+user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, wt.DWORD]
+user32.MonitorFromWindow.restype = ctypes.c_void_p
+user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+user32.IsZoomed.argtypes = [ctypes.c_void_p]
+user32.IsIconic.argtypes = [ctypes.c_void_p]
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.OpenProcess.restype = ctypes.c_void_p
+kernel32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
 
 class GUID(ctypes.Structure):
     _fields_ = [
@@ -1700,8 +1715,26 @@ class TelemetryManager:
         return exe in ("code.exe", "code - insiders.exe", "cursor.exe", "windsurf.exe")
 
     @staticmethod
-    def get_foreground_app_offset_dip(self_hwnd: int) -> float:
+    def get_foreground_app_offset_dip(self_hwnd: int, flat_top: bool = False, dpi_scale: float = 1.0) -> float:
+        fg = user32.GetForegroundWindow()
+        if not fg or fg == self_hwnd or user32.IsIconic(fg):
+            return 0.0
         exe = TelemetryManager._get_foreground_exe(self_hwnd)
-        if exe in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe"):
-            return 42.0  # Lives neatly inside the browser address bar!
-        return 0.0
+        browsers = (
+            "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe",
+            "opera_gx.exe", "vivaldi.exe", "arc.exe", "zen.exe", "floorp.exe",
+            "waterfox.exe", "thorium.exe", "comet.exe",
+        )
+        if exe not in browsers:
+            return 0.0
+        base_dip = 40.0 if flat_top else 35.0
+        scale = max(1.0, float(dpi_scale))
+        if user32.IsZoomed(fg):
+            return base_dip
+        wr = wt.RECT()
+        if user32.GetWindowRect(fg, ctypes.byref(wr)):
+            if wr.top <= 0:
+                return base_dip
+            if wr.top <= int(180 * scale):
+                return wr.top / scale + base_dip
+        return base_dip
