@@ -1127,12 +1127,33 @@ class UiRenderer:
                 self._fill_rrect(g, rx + 5.0, ly_box_y + 7.0, 3.0, 30.0, 1.5, bar_col)
                 lyr = st.media.lyrics
                 if lyr.found and lyr.current_line:
-                    badge = "SYNC" if lyr.synced else "AUTO"
-                    bw_b = 38.0
-                    bx_b = rx + rw - bw_b - 7.0
-                    self._fill_rrect(g, bx_b, ly_box_y + 6.0, bw_b, 15.0, 6.0, 0x18FFFFFF)
-                    self._text(g, badge, bx_b, ly_box_y + 6.0, bw_b, 15.0, "tiny", 0x90EBEBF5, "center")
-                    self._text(g, lyr.current_line, rx + 15.0, ly_box_y + 3.0, rw - 68.0, 21.0, "lyric", 0xFFFFFFFF, "left")
+                    # Top-right compact sync nudge pill group: ‹ [AUTO/+1.5s] ›
+                    has_off = (abs(lyr.sync_offset) >= 0.1)
+                    badge = (f"{lyr.sync_offset:+.1f}s".replace(".0s", "s")) if has_off else ("SYNC" if lyr.synced else "AUTO")
+                    grp_w, grp_h = 76.0, 16.0
+                    gx = rx + rw - grp_w - 6.0
+                    gy = ly_box_y + 5.0
+                    self._fill_rrect(g, gx, gy, grp_w, grp_h, 6.0, 0x16FFFFFF)
+                    if has_off:
+                        self._stroke_rrect(g, gx, gy, grp_w, grp_h, 6.0, _with_alpha(media_accent, 0.50), 0.8)
+                    # Register small buttons BEFORE lyrics_box so hit_test matches them first!
+                    self._add_hit(gx, gy - 2.0, 17.0, grp_h + 4.0, "lyrics_back")
+                    self._add_hit(gx + 17.0, gy - 2.0, 42.0, grp_h + 4.0, "lyrics_reset")
+                    self._add_hit(gx + 59.0, gy - 2.0, 17.0, grp_h + 4.0, "lyrics_fwd")
+                    self._add_hit(rx, ly_box_y, rw, 44.0, "lyrics_box")
+                    if st.hover_id == "lyrics_back":
+                        self._fill_rrect(g, gx + 1.0, gy + 1.0, 15.0, grp_h - 2.0, 5.0, 0x26FFFFFF)
+                    elif st.hover_id == "lyrics_fwd":
+                        self._fill_rrect(g, gx + 60.0, gy + 1.0, 15.0, grp_h - 2.0, 5.0, 0x26FFFFFF)
+                    elif st.hover_id == "lyrics_reset" and has_off:
+                        self._fill_rrect(g, gx + 17.0, gy + 1.0, 42.0, grp_h - 2.0, 5.0, _with_alpha(media_accent, 0.18))
+                    self._text(g, "\u2039", gx, gy - 0.5, 17.0, grp_h, "smallb",
+                               0xFFFFFFFF if st.hover_id == "lyrics_back" else 0xA8EBEBF5, "center")
+                    self._text(g, badge, gx + 17.0, gy, 42.0, grp_h, "tiny",
+                               media_accent if has_off else (0xFFFFFFFF if st.hover_id == "lyrics_reset" else 0x90EBEBF5), "center")
+                    self._text(g, "\u203a", gx + 59.0, gy - 0.5, 17.0, grp_h, "smallb",
+                               0xFFFFFFFF if st.hover_id == "lyrics_fwd" else 0xA8EBEBF5, "center")
+                    self._text(g, lyr.current_line, rx + 15.0, ly_box_y + 3.0, rw - 102.0, 21.0, "lyric", 0xFFFFFFFF, "left")
                     nxt = lyr.next_line or lyr.prev_line
                     if nxt:
                         self._text(g, nxt, rx + 15.0, ly_box_y + 23.0, rw - 24.0, 16.0, "small", 0x80EBEBF5, "left")
