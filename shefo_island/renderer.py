@@ -112,6 +112,8 @@ gdiplus.GdipSetStringFormatLineAlign.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetStringFormatTrimming.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetStringFormatFlags.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipDrawString.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(RectF), ctypes.c_void_p, ctypes.c_void_p]
+gdiplus.GdipMeasureString.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(RectF), ctypes.c_void_p, ctypes.POINTER(RectF), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+gdiplus.GdipSetClipRect.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int]
 gdiplus.GdipCreateBitmapFromHICON.argtypes = [wt.HICON, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipLoadImageFromFile.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
@@ -266,6 +268,7 @@ class UiRenderer:
         self._last_pill = (0.0, 0.0, 0.0, 0.0)
         self._last_vol_bar: Tuple[float, float] = (0.0, 0.0)
         self._icon_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
+        self._marquee: Dict[str, Tuple[str, float]] = {}
         self._art_img = ctypes.c_void_p()
         self._art_ver = -1
 
@@ -281,14 +284,16 @@ class UiRenderer:
 
         # UnitPixel = 2; styles: 0=Regular, 1=Bold
         font_specs = {
-            "title": (14.5, 1),
-            "lyric": (13.6, 1),
-            "bold":  (12.2, 1),
-            "sub":   (11.6, 0),
-            "small": (10.8, 0),
-            "smallb":(10.8, 1),
-            "tiny":  (9.6, 1),
-            "huge":  (23.5, 1),
+            "title":    (14.5, 1),
+            "lyric":    (13.6, 1),
+            "lyric_sm": (11.6, 1),
+            "bold":     (12.2, 1),
+            "sub":      (11.6, 0),
+            "small":    (10.8, 0),
+            "small_sm": (9.6, 0),
+            "smallb":   (10.8, 1),
+            "tiny":     (9.6, 1),
+            "huge":     (23.5, 1),
         }
         for k, (sz, style) in font_specs.items():
             f = ctypes.c_void_p()
@@ -304,6 +309,14 @@ class UiRenderer:
             gdiplus.GdipSetStringFormatFlags(sf, 0x00001000)  # StringFormatFlagsNoWrap
             gdiplus.GdipSetStringFormatTrimming(sf, 3)  # StringTrimmingEllipsisCharacter
             self._fmts[name] = sf
+
+        sf_raw = ctypes.c_void_p()
+        gdiplus.GdipCreateStringFormat(0, 0, ctypes.byref(sf_raw))
+        gdiplus.GdipSetStringFormatAlign(sf_raw, 0)
+        gdiplus.GdipSetStringFormatLineAlign(sf_raw, 1)
+        gdiplus.GdipSetStringFormatFlags(sf_raw, 0x00001000)  # StringFormatFlagsNoWrap
+        gdiplus.GdipSetStringFormatTrimming(sf_raw, 0)  # StringTrimmingNone (for exact measure & marquee)
+        self._fmts["left_raw"] = sf_raw
 
         gdiplus.GdipCreateSolidFill(0xFFFFFFFF, ctypes.byref(self._solid_brush))
         return self._create_surface(int(math.ceil(self.CANVAS_W * self._dpi_scale)),
@@ -476,6 +489,60 @@ class UiRenderer:
             return
         rf = RectF(x, y, w, h)
         gdiplus.GdipDrawString(g, text, -1, self._fonts[font_key], ctypes.byref(rf), self._fmts[align], self._brush(argb))
+
+    def _measure_text_w(self, g, text: str, font_key: str) -> float:
+        if not text:
+            return 0.0
+        layout = RectF(0.0, 0.0, 4096.0, 128.0)
+        bound = RectF()
+        chars_fit = ctypes.c_int(0)
+        lines_fit = ctypes.c_int(0)
+        gdiplus.GdipMeasureString(
+            g, text, -1, self._fonts[font_key], ctypes.byref(layout),
+            self._fmts["left_raw"], ctypes.byref(bound), ctypes.byref(chars_fit), ctypes.byref(lines_fit),
+        )
+        return float(bound.Width) + 6.0
+
+    def _draw_lyric_text(self, g, slot: str, text: str, x: float, y: float, w: float, h: float,
+                         color: int, anim_time: float, is_playing: bool,
+                         primary_font: str = "lyric", fallback_font: str = "lyric_sm",
+                         allow_marquee: bool = True) -> None:
+        if not text or w <= 4.0:
+            return
+        tw = self._measure_text_w(g, text, primary_font)
+        if tw <= w - 4.0:
+            self._text(g, text, x, y, w, h, primary_font, color, "left")
+            return
+        tw2 = self._measure_text_w(g, text, fallback_font)
+        if tw2 <= w - 4.0 or not allow_marquee:
+            self._text(g, text, x, y, w, h, fallback_font, color, "left")
+            return
+
+        # Smooth marquee scroll when even the stepped-down font exceeds dedicated space
+        prev_txt, start_t = self._marquee.get(slot, ("", anim_time))
+        if prev_txt != text:
+            start_t = anim_time
+            self._marquee[slot] = (text, start_t)
+        elapsed = max(0.0, anim_time - start_t) if is_playing else 0.0
+        overflow = (tw2 - w) + 16.0
+        pause_start, pause_end = 0.55, 0.90
+        speed = max(44.0, min(88.0, overflow / 2.5))
+        scroll_dur = overflow / speed
+        cycle = pause_start + scroll_dur + pause_end
+        t_c = (elapsed % cycle) if cycle > 0.1 else 0.0
+        if t_c <= pause_start:
+            off = 0.0
+        elif t_c < pause_start + scroll_dur:
+            off = overflow * ((t_c - pause_start) / scroll_dur)
+        else:
+            off = overflow
+
+        state = ctypes.c_uint32(0)
+        gdiplus.GdipSaveGraphics(g, ctypes.byref(state))
+        gdiplus.GdipSetClipRect(g, x, y, w, h, 1)  # CombineModeIntersect (preserves outer capsule clip!)
+        rf = RectF(x - off, y, tw2 + 24.0, h)
+        gdiplus.GdipDrawString(g, text, -1, self._fonts[fallback_font], ctypes.byref(rf), self._fmts["left_raw"], self._brush(color))
+        gdiplus.GdipRestoreGraphics(g, state)
 
     # ---------- Vector Icons ----------
     def _draw_wifi_icon(self, g, cx: float, cy: float, size: float, quality: int, connected: bool, color: int) -> None:
@@ -859,9 +926,11 @@ class UiRenderer:
             if h >= 40.0 and show_lyr:
                 # Apple Music / DynamicLake style: compact song title on top, BOLD bright lyric line below!
                 self._text(g, st.media.title, tx, y + 3.0, tw, 15.0, "small", 0xA8EBEBF5, "left")
-                self._text(g, f"\u266a {st.media.lyrics.current_line}", tx, y + 18.0, tw, 21.0, "lyric", 0xFFFFFFFF, "left")
+                self._draw_lyric_text(g, "cmp_cur", f"\u266a {st.media.lyrics.current_line}", tx, y + 18.0, tw, 21.0,
+                                      0xFFFFFFFF, st.anim_time, st.media.is_playing, "lyric", "lyric_sm", allow_marquee=True)
             elif show_lyr:
-                self._text(g, f"\u266a {st.media.lyrics.current_line}", tx, y, tw, h, "lyric", 0xFFFFFFFF, "left")
+                self._draw_lyric_text(g, "cmp_cur", f"\u266a {st.media.lyrics.current_line}", tx, y, tw, h,
+                                      0xFFFFFFFF, st.anim_time, st.media.is_playing, "lyric", "lyric_sm", allow_marquee=True)
             else:
                 sub_title = f"{st.media.title} \u00b7 {st.media.artist}" if st.media.artist else st.media.title
                 self._text(g, sub_title, tx, y, tw, h, "bold", 0xFFFFFFFF, "left")
@@ -1153,10 +1222,12 @@ class UiRenderer:
                                media_accent if has_off else (0xFFFFFFFF if st.hover_id == "lyrics_reset" else 0x90EBEBF5), "center")
                     self._text(g, "\u203a", gx + 59.0, gy - 0.5, 17.0, grp_h, "smallb",
                                0xFFFFFFFF if st.hover_id == "lyrics_fwd" else 0xA8EBEBF5, "center")
-                    self._text(g, lyr.current_line, rx + 15.0, ly_box_y + 3.0, rw - 102.0, 21.0, "lyric", 0xFFFFFFFF, "left")
+                    self._draw_lyric_text(g, "exp_cur", lyr.current_line, rx + 15.0, ly_box_y + 3.0, rw - 102.0, 21.0,
+                                          0xFFFFFFFF, st.anim_time, st.media.is_playing, "lyric", "lyric_sm", allow_marquee=True)
                     nxt = lyr.next_line or lyr.prev_line
                     if nxt:
-                        self._text(g, nxt, rx + 15.0, ly_box_y + 23.0, rw - 24.0, 16.0, "small", 0x80EBEBF5, "left")
+                        self._draw_lyric_text(g, "exp_nxt", nxt, rx + 15.0, ly_box_y + 23.0, rw - 24.0, 16.0,
+                                              0x80EBEBF5, st.anim_time, st.media.is_playing, "small", "small_sm", allow_marquee=False)
                 elif lyr.loading:
                     self._text(g, "\u266a  Finding lyrics\u2026", rx + 15.0, ly_box_y, rw - 24.0, 44.0, "bold", 0x8CEBEBF5, "left")
                 else:
@@ -1246,6 +1317,7 @@ class UiRenderer:
         if vw > 1.0:
             self._fill_rrect(g, bar_x, ctl_y - 3.0, vw, 6.0, 3.0, media_accent)
         self._fill_circle(g, bar_x + vw, ctl_y, 5.0, 0xFFFFFFFF)
+        self._add_hit(x + w - 38.0, ctl_y - 12.0, 38.0, 24.0, "media_vol_pct")
         self._text(g, f"{round(pct)}%", x + w - 36.0, ctl_y - 10.0, 36.0, 20.0, "smallb", 0xC8FFFFFF, "right")
 
     def _get_app_icon_bitmap(self, app_path: str) -> Optional[ctypes.c_void_p]:

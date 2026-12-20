@@ -71,6 +71,7 @@ user32.CloseClipboard.argtypes = []
 user32.MessageBeep.argtypes = [wt.UINT]
 user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
 user32.MonitorFromPoint.restype = wt.HMONITOR
+user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
 user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
 
 kernel32.GlobalLock.argtypes = [wt.HANDLE]
@@ -1363,8 +1364,24 @@ class IslandApp:
                 return 0
             elif msg == WM_MOUSEWHEEL:
                 delta = _signed_hiword(wp)
-                if (delta != 0 and self.expanded and self.tab == 0 and
-                        self.hover_id in ("lyrics_box", "lyrics_back", "lyrics_fwd", "lyrics_reset") and
+                if delta == 0:
+                    return 0
+                pt = wt.POINT(_signed_loword(lp), _signed_hiword(lp))
+                user32.ScreenToClient(self.hwnd, ctypes.byref(pt))
+                hit = self.ui.hit_test(pt.x / self.dpi_scale, pt.y / self.dpi_scale)
+                hid = hit.hit_id if hit else self.hover_id
+                if self.expanded and self.tab == 0 and hid in ("media_vol", "media_mute", "media_vol_pct"):
+                    vol, muted = self.tel.get_volume()
+                    step = 4.0 if delta > 0 else -4.0
+                    if muted and delta > 0:
+                        self.tel.toggle_mute()
+                        muted = False
+                    new_vol = max(0.0, min(100.0, round(vol + step)))
+                    self.tel.set_volume(new_vol)
+                    self._prev_vol, self._prev_muted = new_vol, muted
+                    self._render_now()
+                elif (self.expanded and self.tab == 0 and
+                        hid in ("lyrics_box", "lyrics_back", "lyrics_fwd", "lyrics_reset") and
                         self.media.has_media and self.media.lyrics.found):
                     self.tel.nudge_lyrics_offset(1.5 if delta > 0 else -1.5)
                     self.media = self.tel.poll_media()
