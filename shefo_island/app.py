@@ -147,6 +147,7 @@ WM_TIMER = 0x0113
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_MOUSEWHEEL = 0x020A
 WM_DROPFILES = 0x0233
 WM_MOUSELEAVE = 0x02A3
 WM_DPICHANGED = 0x02E0
@@ -906,6 +907,15 @@ class IslandApp:
             # Media-tab own pin: sticks ONLY the collapsed media/lyrics notch (not the whole expanded card!)
             self.cfg.lyrics_pinned = not self.cfg.lyrics_pinned
             save_config(self.cfg)
+        elif hid == "lyrics_back":
+            self.tel.nudge_lyrics_offset(-1.5)
+            self.media = self.tel.poll_media()
+        elif hid == "lyrics_fwd":
+            self.tel.nudge_lyrics_offset(1.5)
+            self.media = self.tel.poll_media()
+        elif hid == "lyrics_reset":
+            self.tel.reset_lyrics_offset()
+            self.media = self.tel.poll_media()
         elif hid == "media_like":
             if self.media.has_media and self.media.title:
                 key = f"{self.media.artist}|{self.media.title}".lower()
@@ -1350,6 +1360,15 @@ class IslandApp:
                 return 0
             elif msg == WM_LBUTTONUP:
                 self._on_mouse_up()
+                return 0
+            elif msg == WM_MOUSEWHEEL:
+                delta = _signed_hiword(wp)
+                if (delta != 0 and self.expanded and self.tab == 0 and
+                        self.hover_id in ("lyrics_box", "lyrics_back", "lyrics_fwd", "lyrics_reset") and
+                        self.media.has_media and self.media.lyrics.found):
+                    self.tel.nudge_lyrics_offset(1.5 if delta > 0 else -1.5)
+                    self.media = self.tel.poll_media()
+                    self._render_now()
                 return 0
             elif msg == WM_DROPFILES:
                 self._on_drop_files(wp)

@@ -226,6 +226,7 @@ class LyricsState:
     found: bool = False
     synced: bool = False
     source: str = ""
+    sync_offset: float = 0.0
     prev_line: str = ""
     current_line: str = ""
     next_line: str = ""
@@ -360,9 +361,10 @@ class TelemetryManager:
         self._start_smtc_worker()
 
         self._lyrics_lock = threading.Lock()
-        # key -> (synced_bool, source_str, lines[(sec, text)], raw_plain[(text, after_break)]|None, paced_dur, failed_at)
+        # key -> (synced_bool, source_str, lines[(sec, text)], raw_plain[(text, break_weight)]|None, paced_dur, failed_at, starts_intro)
         self._lyrics_cache: dict = {}
         self._lyrics_fetching: set = set()
+        self._lyrics_offsets: Dict[str, float] = {}
         self._lyrics_track_key = ""
         self._lyrics_elapsed = 0.0
         self._lyrics_last_t = time.monotonic()
@@ -374,6 +376,7 @@ class TelemetryManager:
         self._art_fetching: set = set()
         self._art_ver_counter = 100
         self._spotify_meta: Dict[str, dict] = {}  # key -> {album, art_url, duration_sec, is_spotify}
+        self._track_meta: Dict[str, dict] = {}    # key -> {duration_sec, album} from Deezer/iTunes
 
     def _init_audio(self) -> None:
         p_enum = ctypes.c_void_p()
@@ -587,6 +590,7 @@ class TelemetryManager:
             key = f"{ms.artist}|{ms.title}".lower()
             with self._art_lock:
                 sp = self._spotify_meta.get(key)
+                tm = self._track_meta.get(key)
             if sp and sp.get("is_spotify"):
                 ms.is_spotify = True
                 ms.app_name = "Spotify"
@@ -595,6 +599,12 @@ class TelemetryManager:
                 sp_dur = float(sp.get("duration_sec", 0.0) or 0.0)
                 if sp_dur > 1.0 and ms.duration_sec <= 1.0:
                     ms.duration_sec = sp_dur
+            if tm:
+                if not ms.album and tm.get("album"):
+                    ms.album = str(tm["album"])
+                tm_dur = float(tm.get("duration_sec", 0.0) or 0.0)
+                if tm_dur > 1.0 and ms.duration_sec <= 1.0:
+                    ms.duration_sec = tm_dur
 
             ms.art_ver = int(smtc.get("art_ver", 0) or 0)
             ap = str(smtc.get("art", "") or "")
@@ -691,20 +701,28 @@ class TelemetryManager:
         return lines
 
     @staticmethod
-    def _clean_plain_lyrics(text: str) -> List[Tuple[str, bool]]:
-        out: List[Tuple[str, bool]] = []
-        pending_break = False
-        sec_pat = re.compile(r"^[\[\(]\s*(?:verse|chorus|pre[- ]?chorus|post[- ]?chorus|bridge|outro|intro|hook|refrain|interlude|instrumental|break|solo|part)[^\]\)]*[\]\)]\s*$", re.I)
+    def _clean_plain_lyrics(text: str) -> Tuple[List[Tuple[str, float]], bool]:
+        out: List[Tuple[str, float]] = []
+        pending_break = 0.0
+        starts_intro = False
+        sec_pat = re.compile(r"^[\[\(]\s*(?:verse|chorus|pre[- ]?chorus|post[- ]?chorus|bridge|outro|intro|hook|refrain|interlude|instrumental|break|solo|guitar solo|drop|beat switch|part)[^\]\)]*[\]\)]\s*$", re.I)
+        long_break_pat = re.compile(r"(?:instrumental|guitar\s*solo|solo|interlude|drop|beat\s*switch|break)", re.I)
+        intro_pat = re.compile(r"^[\[\(]\s*intro\b", re.I)
         boiler_pat = re.compile(r"(?:^\d*\s*contributors?|you might also like|translations?\s*$|embed\s*$|lyrics\s*$)", re.I)
         for raw in text.splitlines():
             ln = " ".join(raw.split()).strip()
             if not ln:
                 if out:
-                    pending_break = True
+                    pending_break = max(pending_break, 0.55)
                 continue
             if sec_pat.match(ln) or (ln.startswith("[") and ln.endswith("]") and len(ln) <= 48):
-                if out:
-                    pending_break = True
+                if not out and intro_pat.search(ln):
+                    starts_intro = True
+                elif out:
+                    if long_break_pat.search(ln):
+                        pending_break = max(pending_break, 2.8)
+                    else:
+                        pending_break = max(pending_break, 0.75)
                 continue
             if boiler_pat.search(ln) and len(ln) <= 60:
                 continue
@@ -715,28 +733,79 @@ class TelemetryManager:
             if ln.lower().startswith("paroles de la chanson "):
                 continue
             out.append((ln, pending_break))
-            pending_break = False
-        return out
+            pending_break = 0.0
+        return out, starts_intro
 
     @staticmethod
-    def _pace_plain_lyrics(raw_plain: List[Tuple[str, bool]], duration_sec: float) -> List[Tuple[float, str]]:
+    def _pace_plain_lyrics(raw_plain: List[Tuple[str, float]], duration_sec: float, starts_intro: bool = False) -> List[Tuple[float, str]]:
         if not raw_plain:
             return []
-        dur = duration_sec if duration_sec > 20.0 else 210.0
-        intro = min(14.0, max(4.0, dur * 0.065))
-        outro = max(intro + 20.0, dur * 0.92)
+        dur = duration_sec if duration_sec > 20.0 else 195.0
+        intro = min(5.0, dur * 0.03) if starts_intro else min(9.5, max(4.5, dur * 0.045))
+        outro = max(intro + 20.0, dur * 0.93)
         span = max(10.0, outro - intro)
-        weights = [max(14.0, float(len(txt))) + (18.0 if brk else 0.0) for txt, brk in raw_plain]
-        total_w = sum(weights) or 1.0
+
+        def _brk_val(b) -> float:
+            if b is True:
+                return 0.75
+            if b is False or b is None:
+                return 0.0
+            try:
+                return max(0.0, float(b))
+            except Exception:
+                return 0.0
+
+        def _line_w(txt: str) -> float:
+            words = max(1, len(txt.split()))
+            return 1.0 + 0.24 * (words ** 0.72)
+
+        brks = [_brk_val(b) for _, b in raw_plain]
+        lws = [_line_w(t) for t, _ in raw_plain]
+        total_w = sum(lws) + sum(brks[1:])
+        total_w = total_w if total_w > 0 else 1.0
+
         res: List[Tuple[float, str]] = []
         acc = 0.0
-        for i, (txt, brk) in enumerate(raw_plain):
-            if i > 0 and brk:
-                acc += 18.0
+        for i, (txt, _b) in enumerate(raw_plain):
+            if i > 0 and brks[i] > 0.0:
+                acc += brks[i]
             ts = intro + (acc / total_w) * span
             res.append((round(ts, 2), txt))
-            acc += max(14.0, float(len(txt)))
+            acc += lws[i]
         return res
+
+    @staticmethod
+    def _persist_offset_to_disk(key: str, offset: float) -> None:
+        disk_path = TelemetryManager._lyrics_cache_path(key)
+        if not os.path.exists(disk_path):
+            return
+        try:
+            with open(disk_path, "r", encoding="utf-8") as f:
+                cj = json.load(f)
+            cj["offset"] = round(float(offset), 2)
+            with open(disk_path, "w", encoding="utf-8") as f:
+                json.dump(cj, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def nudge_lyrics_offset(self, delta_sec: float) -> float:
+        key = self._lyrics_track_key
+        if not key:
+            return 0.0
+        with self._lyrics_lock:
+            cur = self._lyrics_offsets.get(key, 0.0)
+            nxt = max(-45.0, min(45.0, round((cur + delta_sec) * 2.0) / 2.0))
+            self._lyrics_offsets[key] = nxt
+        self._persist_offset_to_disk(key, nxt)
+        return nxt
+
+    def reset_lyrics_offset(self) -> None:
+        key = self._lyrics_track_key
+        if not key:
+            return
+        with self._lyrics_lock:
+            self._lyrics_offsets[key] = 0.0
+        self._persist_offset_to_disk(key, 0.0)
 
     @staticmethod
     def _lyrics_cache_path(key: str) -> str:
@@ -767,9 +836,10 @@ class TelemetryManager:
             if duration_sec > 1.0:
                 with self._lyrics_lock:
                     cached = self._lyrics_cache.get(key)
-                    if cached and not cached[0] and cached[3] and abs(cached[4] - duration_sec) > 5.0:
-                        new_lines = self._pace_plain_lyrics(cached[3], duration_sec)
-                        self._lyrics_cache[key] = (False, cached[1], new_lines, cached[3], duration_sec, 0.0)
+                    if cached and not cached[0] and cached[3] and abs(cached[4] - duration_sec) > 3.0:
+                        starts_i = cached[6] if len(cached) > 6 else False
+                        new_lines = self._pace_plain_lyrics(cached[3], duration_sec, starts_i)
+                        self._lyrics_cache[key] = (False, cached[1], new_lines, cached[3], duration_sec, 0.0, starts_i)
 
         if not art_url:
             return
@@ -844,15 +914,18 @@ class TelemetryManager:
 
             q_clean_a = " ".join(re.sub(r"[^\w\s]", " ", clean_a).split())
             q_clean_t = " ".join(re.sub(r"[^\w\s]", " ", clean_t).split())
+            primary_a = re.split(r"\s*(?:,|&|feat\.?|ft\.?|x)\s*", clean_a, maxsplit=1, flags=re.I)[0].strip()
             q_str = f"{q_clean_a} {q_clean_t}".strip() or title
 
             disk_path = self._lyrics_cache_path(key)
             synced = False
             source = ""
+            starts_intro = False
             parsed: List[Tuple[float, str]] = []
-            raw_plain: Optional[List[Tuple[str, bool]]] = None
-            lrclib_plain_backup: Optional[List[Tuple[str, bool]]] = None
+            raw_plain: Optional[List[Tuple[str, float]]] = None
+            lrclib_plain_backup: Optional[Tuple[List[Tuple[str, float]], bool]] = None
             from_disk = False
+            disk_offset: Optional[float] = None
 
             try:
                 # Stage 0: Local disk cache
@@ -860,27 +933,38 @@ class TelemetryManager:
                     try:
                         with open(disk_path, "r", encoding="utf-8") as f:
                             cj = json.load(f)
+                        if "offset" in cj:
+                            disk_offset = float(cj["offset"])
+                        starts_intro = bool(cj.get("starts_intro", False))
                         if cj.get("synced") and cj.get("lrc"):
                             parsed = [(float(p[0]), str(p[1])) for p in cj["lrc"]]
                             synced = True
                             source = str(cj.get("source") or "Synced")
                             from_disk = True
                         elif cj.get("plain"):
-                            raw_plain = [(str(p[0]), bool(p[1])) for p in cj["plain"]]
-                            parsed = self._pace_plain_lyrics(raw_plain, duration_sec)
+                            raw_plain = [
+                                (str(p[0]), 0.75 if p[1] is True else (0.0 if p[1] is False else float(p[1])))
+                                for p in cj["plain"]
+                            ]
+                            parsed = self._pace_plain_lyrics(raw_plain, duration_sec, starts_intro)
                             synced = False
                             source = str(cj.get("source") or "Auto")
                             from_disk = True
                     except Exception:
                         pass
 
-                # Stage 1: LRCLIB (exact get + scored punctuation-normalized search)
+                # Stage 1: LRCLIB (exact get + primary artist + scored normalized search)
                 if not parsed:
-                    if clean_a and clean_t:
+                    artist_tries = [clean_a] if clean_a else []
+                    if primary_a and primary_a.lower() != clean_a.lower():
+                        artist_tries.append(primary_a)
+                    for try_a in artist_tries:
+                        if not clean_t or parsed:
+                            break
                         try:
                             url = (
                                 "https://lrclib.net/api/get?"
-                                f"artist_name={urllib.parse.quote(clean_a)}&track_name={urllib.parse.quote(clean_t)}"
+                                f"artist_name={urllib.parse.quote(try_a)}&track_name={urllib.parse.quote(clean_t)}"
                             )
                             req = urllib.request.Request(url, headers={"User-Agent": ua_app})
                             with urllib.request.urlopen(req, timeout=4.5) as resp:
@@ -891,9 +975,9 @@ class TelemetryManager:
                                     if lrc:
                                         parsed, synced, source = lrc, True, "Synced"
                                 elif item.get("plainLyrics") and not lrclib_plain_backup:
-                                    pl = self._clean_plain_lyrics(str(item["plainLyrics"]))
+                                    pl, s_in = self._clean_plain_lyrics(str(item["plainLyrics"]))
                                     if len(pl) >= 3:
-                                        lrclib_plain_backup = pl
+                                        lrclib_plain_backup = (pl, s_in)
                         except Exception:
                             pass
 
@@ -909,12 +993,12 @@ class TelemetryManager:
                             for item in arr[:8]:
                                 if not isinstance(item, dict):
                                     continue
-                                sc = self._match_score(
-                                    str(item.get("artistName") or ""),
-                                    str(item.get("trackName") or ""),
-                                    clean_a, clean_t,
-                                    float(item.get("duration") or 0.0), duration_sec,
-                                )
+                                ca_i = str(item.get("artistName") or "")
+                                ct_i = str(item.get("trackName") or "")
+                                cd_i = float(item.get("duration") or 0.0)
+                                sc = self._match_score(ca_i, ct_i, clean_a, clean_t, cd_i, duration_sec)
+                                if primary_a and primary_a.lower() != clean_a.lower():
+                                    sc = max(sc, self._match_score(ca_i, ct_i, primary_a, clean_t, cd_i, duration_sec))
                                 if sc < 0.45:
                                     continue
                                 if item.get("syncedLyrics") and sc > best_sync[0]:
@@ -922,9 +1006,9 @@ class TelemetryManager:
                                     if lrc:
                                         best_sync = (sc, lrc)
                                 elif item.get("plainLyrics") and sc > best_plain[0]:
-                                    pl = self._clean_plain_lyrics(str(item["plainLyrics"]))
+                                    pl, s_in = self._clean_plain_lyrics(str(item["plainLyrics"]))
                                     if len(pl) >= 3:
-                                        best_plain = (sc, pl)
+                                        best_plain = (sc, (pl, s_in))
                             if best_sync[1]:
                                 parsed, synced, source = best_sync[1], True, "Synced"
                             elif best_plain[1] and not lrclib_plain_backup:
@@ -951,6 +1035,8 @@ class TelemetryManager:
                             s_tit = str(s.get("name") or "")
                             s_dur = float(s.get("dt") or 0.0) / 1000.0
                             sc = self._match_score(s_art, s_tit, clean_a, clean_t, s_dur, duration_sec)
+                            if primary_a and primary_a.lower() != clean_a.lower():
+                                sc = max(sc, self._match_score(s_art, s_tit, primary_a, clean_t, s_dur, duration_sec))
                             if sc > best_sc and s.get("id"):
                                 best_sc = sc
                                 best_sid = s["id"]
@@ -1004,18 +1090,19 @@ class TelemetryManager:
                                 page_html = presp.read().decode("utf-8", errors="ignore")
                             gp = _GeniusParser()
                             gp.feed(page_html)
-                            pl = self._clean_plain_lyrics("".join(gp.chunks))
+                            pl, s_in = self._clean_plain_lyrics("".join(gp.chunks))
                             if len(pl) >= 3:
                                 raw_plain = pl
-                                parsed = self._pace_plain_lyrics(pl, duration_sec)
+                                starts_intro = s_in
+                                parsed = self._pace_plain_lyrics(pl, duration_sec, starts_intro)
                                 synced, source = False, "Auto"
                     except Exception:
                         pass
 
                 # Stage 4: LRCLIB plainLyrics backup / Lyrics.ovh fallback
                 if not parsed and lrclib_plain_backup:
-                    raw_plain = lrclib_plain_backup
-                    parsed = self._pace_plain_lyrics(lrclib_plain_backup, duration_sec)
+                    raw_plain, starts_intro = lrclib_plain_backup
+                    parsed = self._pace_plain_lyrics(raw_plain, duration_sec, starts_intro)
                     synced, source = False, "Auto"
 
                 if not parsed and clean_a and clean_t:
@@ -1030,10 +1117,11 @@ class TelemetryManager:
                             od = json.loads(oresp.read().decode("utf-8", errors="ignore"))
                         olyr = str(od.get("lyrics") or "").strip()
                         if olyr:
-                            pl = self._clean_plain_lyrics(olyr)
+                            pl, s_in = self._clean_plain_lyrics(olyr)
                             if len(pl) >= 3:
                                 raw_plain = pl
-                                parsed = self._pace_plain_lyrics(pl, duration_sec)
+                                starts_intro = s_in
+                                parsed = self._pace_plain_lyrics(pl, duration_sec, starts_intro)
                                 synced, source = False, "Auto"
                     except Exception:
                         pass
@@ -1045,6 +1133,8 @@ class TelemetryManager:
                         payload = {
                             "synced": synced,
                             "source": source,
+                            "starts_intro": starts_intro,
+                            "offset": 0.0,
                             "lrc": [[round(t, 2), tx] for t, tx in parsed] if synced else [],
                             "plain": [[tx, brk] for tx, brk in (raw_plain or [])],
                         }
@@ -1053,13 +1143,15 @@ class TelemetryManager:
                     except Exception:
                         pass
             finally:
-                paced_dur = duration_sec if duration_sec > 20.0 else 210.0
+                paced_dur = duration_sec if duration_sec > 20.0 else 195.0
                 failed_at = 0.0 if parsed else time.monotonic()
                 with self._lyrics_lock:
+                    if disk_offset is not None and key not in self._lyrics_offsets:
+                        self._lyrics_offsets[key] = disk_offset
                     self._lyrics_fetching.discard(key)
                     if len(self._lyrics_cache) >= 40:
                         self._lyrics_cache.pop(next(iter(self._lyrics_cache)))
-                    self._lyrics_cache[key] = (synced, source, parsed, raw_plain, paced_dur, failed_at)
+                    self._lyrics_cache[key] = (synced, source, parsed, raw_plain, paced_dur, failed_at, starts_intro)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1071,6 +1163,7 @@ class TelemetryManager:
         h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
         sp_disk_path = os.path.join(art_dir, f"{h}_sp.jpg")
         disk_path = os.path.join(art_dir, f"{h}.jpg")
+        meta_path = os.path.join(art_dir, f"{h}_meta.json")
 
         with self._art_lock:
             cached = self._art_cache.get(key)
@@ -1082,6 +1175,15 @@ class TelemetryManager:
                     return
                 if failed_at > 0 and (time.monotonic() - failed_at) < 12.0:
                     return
+            # Load persisted track metadata (exact duration & album) if available
+            if key not in self._track_meta and os.path.exists(meta_path):
+                try:
+                    with open(meta_path, "r", encoding="utf-8") as f:
+                        mj = json.load(f)
+                    if isinstance(mj, dict):
+                        self._track_meta[key] = mj
+                except Exception:
+                    pass
             # Prefer persisted official Spotify cover art first
             if os.path.exists(sp_disk_path) and os.path.getsize(sp_disk_path) > 512:
                 self._art_ver_counter += 1
@@ -1089,14 +1191,16 @@ class TelemetryManager:
                 self._art_cache[key] = (sp_disk_path, ver, 0.0)
                 ms.art_path = sp_disk_path
                 ms.art_ver = ver
-                return
-            if os.path.exists(disk_path) and os.path.getsize(disk_path) > 512:
+                if key in self._track_meta:
+                    return
+            elif os.path.exists(disk_path) and os.path.getsize(disk_path) > 512:
                 self._art_ver_counter += 1
                 ver = self._art_ver_counter
                 self._art_cache[key] = (disk_path, ver, 0.0)
                 ms.art_path = disk_path
                 ms.art_ver = ver
-                return
+                if key in self._track_meta:
+                    return
             if key in self._art_fetching:
                 return
             self._art_fetching.add(key)
@@ -1106,12 +1210,14 @@ class TelemetryManager:
 
         def worker():
             saved_path = ""
+            found_dur = 0.0
+            found_album = ""
             try:
                 q_raw = re.sub(r"[^\w\s]", " ", f"{clean_a} {clean_t}").strip() or ms.title
                 q = " ".join(q_raw.split())
                 art_url = ""
 
-                # 1. Deezer public search with strict artist+title scoring
+                # 1. Deezer public search with strict artist+title scoring (also captures real duration & album!)
                 try:
                     durl = f"https://api.deezer.com/search?q={urllib.parse.quote(q)}&limit=5"
                     req = urllib.request.Request(durl, headers={"User-Agent": "ShefoIsland/1.0"})
@@ -1127,6 +1233,8 @@ class TelemetryManager:
                         if sc > best_sc and cand_url:
                             best_sc = sc
                             art_url = cand_url
+                            found_dur = float(item.get("duration") or 0.0)
+                            found_album = str(alb.get("title") or "")
                 except Exception:
                     pass
 
@@ -1146,10 +1254,23 @@ class TelemetryManager:
                             if sc > best_sc and cand_url:
                                 best_sc = sc
                                 art_url = cand_url
+                                found_dur = float(res.get("trackTimeMillis") or 0.0) / 1000.0
+                                found_album = str(res.get("collectionName") or "")
                     except Exception:
                         pass
 
-                if art_url:
+                if found_dur > 1.0 or found_album:
+                    meta_obj = {"duration_sec": round(found_dur, 1), "album": found_album}
+                    with self._art_lock:
+                        self._track_meta[key] = meta_obj
+                    try:
+                        os.makedirs(art_dir, exist_ok=True)
+                        with open(meta_path, "w", encoding="utf-8") as f:
+                            json.dump(meta_obj, f, ensure_ascii=False)
+                    except Exception:
+                        pass
+
+                if art_url and not (os.path.exists(disk_path) and os.path.getsize(disk_path) > 512):
                     req2 = urllib.request.Request(art_url, headers={"User-Agent": "ShefoIsland/1.0"})
                     with urllib.request.urlopen(req2, timeout=6) as r2:
                         img_bytes = r2.read()
@@ -1158,12 +1279,13 @@ class TelemetryManager:
                         with open(disk_path, "wb") as f:
                             f.write(img_bytes)
                         saved_path = disk_path
+                elif os.path.exists(disk_path) and os.path.getsize(disk_path) > 512:
+                    saved_path = disk_path
             except Exception:
                 pass
             finally:
                 with self._art_lock:
                     self._art_fetching.discard(key)
-                    # Don't overwrite a Spotify official cover that arrived while Deezer/iTunes was running
                     cur = self._art_cache.get(key)
                     if not (cur and cur[0] and cur[0].endswith("_sp.jpg")):
                         self._art_ver_counter += 1
@@ -1213,17 +1335,26 @@ class TelemetryManager:
                 self._lyrics_fetching.add(key)
                 self._fetch_lyrics_async(key, ms.artist, ms.title, ms.duration_sec)
                 fetching = True
+            elif cached is not None:
+                # Dynamically re-pace plain/scraped lyrics whenever real duration arrives!
+                if (not cached[0] and cached[3] and ms.duration_sec > 20.0 and
+                        abs(cached[4] - ms.duration_sec) > 3.0):
+                    starts_i = cached[6] if len(cached) > 6 else False
+                    new_lines = self._pace_plain_lyrics(cached[3], ms.duration_sec, starts_i)
+                    cached = (False, cached[1], new_lines, cached[3], ms.duration_sec, 0.0, starts_i)
+                    self._lyrics_cache[key] = cached
+            off = self._lyrics_offsets.get(key, 0.0)
 
         if cached is None:
             ms.lyrics = LyricsState(track_key=key, loading=fetching)
             return
 
-        synced, source, lines, _raw_plain, _paced_dur, _failed_at = cached
+        synced, source, lines = cached[0], cached[1], cached[2]
         if not lines:
             ms.lyrics = LyricsState(track_key=key, loading=False, found=False)
             return
 
-        t = self._lyrics_elapsed
+        t = self._lyrics_elapsed + off
         idx = 0
         # Slight 0.5s karaoke visual lead so each line appears right on the beat
         for i, (ts, _) in enumerate(lines):
@@ -1236,7 +1367,7 @@ class TelemetryManager:
         next_l = lines[idx + 1][1] if idx + 1 < len(lines) else ""
         ms.lyrics = LyricsState(
             track_key=key, loading=False, found=True, synced=synced, source=source,
-            prev_line=prev_l, current_line=cur_l, next_line=next_l,
+            sync_offset=off, prev_line=prev_l, current_line=cur_l, next_line=next_l,
         )
 
     # ---------- CPU / RAM / Battery / Privacy ----------
