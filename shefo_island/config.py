@@ -58,6 +58,12 @@ class QuickApp:
 
 
 @dataclass
+class ClipItem:
+    text: str
+    pinned: bool = False
+
+
+@dataclass
 class ShelfItem:
     name: str
     full_path: str
@@ -111,6 +117,7 @@ class AppConfig:
     spotify_expires_at: float = 0.0
     pinned_apps: List[QuickApp] = field(default_factory=list)
     shelf_items: List[ShelfItem] = field(default_factory=list)
+    pinned_clips: List[str] = field(default_factory=list)
 
 
 def get_data_dir() -> str:
@@ -255,6 +262,8 @@ def load_config() -> AppConfig:
                     is_dir = os.path.isdir(fp)
                     sz = 0 if is_dir else os.path.getsize(fp)
                     cfg.shelf_items.append(ShelfItem(os.path.basename(fp) or fp, fp, is_dir, sz))
+
+            cfg.pinned_clips = [str(s) for s in raw.get("pinned_clips", []) if isinstance(s, str) and s.strip()][:5]
         except Exception:
             pass
 
@@ -291,6 +300,7 @@ def save_config(cfg: AppConfig) -> None:
         "spotify_expires_at": cfg.spotify_expires_at,
         "pinned_apps": [{"name": a.name, "path": a.path, "args": a.args} for a in cfg.pinned_apps],
         "shelf_paths": [it.full_path for it in cfg.shelf_items],
+        "pinned_clips": cfg.pinned_clips[:5],
     }
     try:
         with open(path, "w", encoding="utf-8") as f:
