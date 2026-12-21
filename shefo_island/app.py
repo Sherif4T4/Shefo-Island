@@ -1,14 +1,16 @@
 from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
+import datetime
+import hashlib
 import math
 import os
 import time
 from typing import List, Optional
 
 from .config import (
-    AppConfig, POSITIONS, STYLES, VERTICAL_POSITIONS, QuickApp, ShelfItem, get_icon_path, get_theme,
-    load_config, save_config, set_startup_enabled,
+    AppConfig, ClipItem, POSITIONS, STYLES, VERTICAL_POSITIONS, QuickApp, ShelfItem,
+    get_data_dir, get_icon_path, get_theme, load_config, save_config, set_startup_enabled,
 )
 from .renderer import RenderState, SpringVal, TimerState, ToastState, UiRenderer
 from .spotify_api import REDIRECT_URI, SpotifyClient
@@ -63,11 +65,15 @@ user32.GetKeyState.restype = ctypes.c_short
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.OpenClipboard.argtypes = [wt.HWND]
+user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+user32.RegisterClipboardFormatW.argtypes = [wt.LPCWSTR]
+user32.RegisterClipboardFormatW.restype = wt.UINT
 user32.GetClipboardData.argtypes = [wt.UINT]
 user32.GetClipboardData.restype = wt.HANDLE
 user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
 user32.EmptyClipboard.argtypes = []
 user32.CloseClipboard.argtypes = []
+gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
 user32.MessageBeep.argtypes = [wt.UINT]
 user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
 user32.MonitorFromPoint.restype = wt.HMONITOR
@@ -76,6 +82,8 @@ user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, 
 
 kernel32.GlobalLock.argtypes = [wt.HANDLE]
 kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalSize.argtypes = [wt.HANDLE]
+kernel32.GlobalSize.restype = ctypes.c_size_t
 kernel32.GlobalUnlock.argtypes = [wt.HANDLE]
 kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = wt.HANDLE
@@ -206,7 +214,9 @@ class IslandApp:
         self.weather = WeatherData()
         self.toast = ToastState()
         self.timer = TimerState()
-        self.clips: List[str] = []
+        self.clips: List[ClipItem] = [ClipItem(t, pinned=True) for t in self.cfg.pinned_clips]
+        self._cf_png = int(user32.RegisterClipboardFormatW("PNG") or 0)
+        self._shelf_img_hashes: dict = {}
         self._liked_keys: set = set()
 
         self.mode = "idle"
@@ -981,10 +991,16 @@ class IslandApp:
             self.apps_edit = not self.apps_edit
         elif hid == "shelf_item" and 0 <= idx < len(self.cfg.shelf_items):
             shell32.ShellExecuteW(None, "open", self.cfg.shelf_items[idx].full_path, None, None, 1)
+        elif hid == "shelf_copy" and 0 <= idx < len(self.cfg.shelf_items):
+            if self._copy_image_to_clipboard(self.cfg.shelf_items[idx].full_path):
+                self._show_toast("clip", "Image copied", "Ready to paste", -1.0, get_theme(self.cfg.theme_index).accent, 1.6)
         elif hid == "shelf_remove" and 0 <= idx < len(self.cfg.shelf_items):
-            self.cfg.shelf_items.pop(idx)
+            rem = self.cfg.shelf_items.pop(idx)
+            self._cleanup_shelf_image_if_managed(rem.full_path)
             save_config(self.cfg)
         elif hid == "shelf_clear":
+            for it in self.cfg.shelf_items:
+                self._cleanup_shelf_image_if_managed(it.full_path)
             self.cfg.shelf_items.clear()
             save_config(self.cfg)
         elif hid == "timer_preset":
@@ -1003,10 +1019,17 @@ class IslandApp:
         elif hid == "timer_reset":
             self.timer = TimerState()
         elif hid == "clip_item" and 0 <= idx < len(self.clips):
-            self._copy_to_clipboard(self.clips[idx])
+            self._copy_to_clipboard(self.clips[idx].text)
             self._show_toast("clip", "Copied from history", "Ready to paste", -1.0, 0xFF38BDF8, 1.5)
+        elif hid == "clip_pin" and 0 <= idx < len(self.clips):
+            self.clips[idx].pinned = not self.clips[idx].pinned
+            self._sort_and_save_clips(persist=True)
+        elif hid == "clip_delete" and 0 <= idx < len(self.clips):
+            was_pinned = self.clips[idx].pinned
+            self.clips.pop(idx)
+            self._sort_and_save_clips(persist=was_pinned)
         elif hid == "clip_clear":
-            self.clips.clear()
+            self.clips = [c for c in self.clips if c.pinned]
         elif hid == "speed_test":
             self.tel.run_speed_test_async(on_done=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
             self.sys.net.speed_testing = True
@@ -1119,34 +1142,174 @@ class IslandApp:
             self._compute_targets()
             self._start_anim()
 
+    def _sort_and_save_clips(self, persist: bool = False) -> None:
+        pinned = [c for c in self.clips if c.pinned][:5]
+        unpinned = [c for c in self.clips if not c.pinned]
+        self.clips = (pinned + unpinned)[:10]
+        if persist:
+            self.cfg.pinned_clips = [c.text for c in pinned]
+            save_config(self.cfg)
+
+    def _shelf_images_dir(self) -> str:
+        d = os.path.join(get_data_dir(), "shelf_images")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _cleanup_shelf_image_if_managed(self, fp: str) -> None:
+        try:
+            managed = os.path.normcase(os.path.abspath(self._shelf_images_dir()))
+            target = os.path.normcase(os.path.abspath(fp))
+            if target.startswith(managed + os.sep) and os.path.exists(fp):
+                os.remove(fp)
+            self._shelf_img_hashes = {h: p for h, p in self._shelf_img_hashes.items() if os.path.normcase(os.path.abspath(p)) != target}
+        except OSError:
+            pass
+
+    def _add_image_path_to_shelf(self, fp: str, label: str = "") -> bool:
+        if not fp or not os.path.exists(fp):
+            return False
+        low = fp.lower()
+        existing = [it for it in self.cfg.shelf_items if it.full_path.lower() == low]
+        if existing:
+            self.cfg.shelf_items.remove(existing[0])
+            self.cfg.shelf_items.insert(0, existing[0])
+        else:
+            sz = os.path.getsize(fp)
+            self.cfg.shelf_items.insert(0, ShelfItem(label or os.path.basename(fp) or "Image", fp, False, sz))
+            self.cfg.shelf_items = self.cfg.shelf_items[:12]
+        save_config(self.cfg)
+        return True
+
+    def _copy_image_to_clipboard(self, img_path: str) -> bool:
+        hbm = self.ui.load_image_as_hbitmap(img_path)
+        if not hbm:
+            return False
+        if not user32.OpenClipboard(self.hwnd):
+            gdi32.DeleteObject(ctypes.c_void_p(hbm))
+            return False
+        transferred = False
+        try:
+            self._ignore_next_clip = True
+            user32.EmptyClipboard()
+            if user32.SetClipboardData(2, hbm):  # CF_BITMAP
+                transferred = True
+        finally:
+            user32.CloseClipboard()
+            if not transferred:
+                gdi32.DeleteObject(ctypes.c_void_p(hbm))
+        return transferred
+
     def _on_clipboard_update(self) -> None:
         if self._ignore_next_clip:
             self._ignore_next_clip = False
             return
-        if not user32.IsClipboardFormatAvailable(13):  # CF_UNICODETEXT
+
+        img_exts = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
+        has_hdrop = bool(user32.IsClipboardFormatAvailable(15))  # CF_HDROP
+        has_png = bool(self._cf_png and user32.IsClipboardFormatAvailable(self._cf_png))
+        has_bmp = bool(user32.IsClipboardFormatAvailable(2))     # CF_BITMAP
+        has_txt = bool(user32.IsClipboardFormatAvailable(13))    # CF_UNICODETEXT
+
+        if not (has_hdrop or has_png or has_bmp or has_txt):
             return
         if not user32.OpenClipboard(self.hwnd):
             return
+
+        added_img = False
+        clip_changed = False
         try:
-            hdata = user32.GetClipboardData(13)
-            if hdata:
-                ptr = kernel32.GlobalLock(hdata)
-                if ptr:
-                    try:
-                        s = ctypes.wstring_at(ptr)
-                    finally:
-                        kernel32.GlobalUnlock(hdata)
-                    s = " ".join(s.split()).strip()
-                    if s:
-                        s = s[:180]
-                        if s in self.clips:
-                            self.clips.remove(s)
-                        self.clips.insert(0, s)
-                        self.clips = self.clips[:10]
-                        if self.expanded and self.tab == 4:
-                            self._render_now()
+            # 1. Copied image files from Explorer (CF_HDROP)
+            if has_hdrop:
+                hdrop = user32.GetClipboardData(15)
+                if hdrop:
+                    cnt = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    for i in range(min(cnt, 6)):
+                        buf = ctypes.create_unicode_buffer(520)
+                        if shell32.DragQueryFileW(hdrop, i, buf, 520):
+                            fp = buf.value
+                            if os.path.splitext(fp)[1].lower() in img_exts and os.path.exists(fp):
+                                added_img = self._add_image_path_to_shelf(fp) or added_img
+
+            # 2. Copied screenshot / image bytes (PNG registered format or CF_BITMAP)
+            if not added_img and (has_png or has_bmp):
+                img_dir = self._shelf_images_dir()
+                tmp_path = os.path.join(img_dir, "_tmp_clip.png")
+                saved_tmp = False
+                if has_png:
+                    hp = user32.GetClipboardData(self._cf_png)
+                    if hp:
+                        sz = int(kernel32.GlobalSize(hp) or 0)
+                        ptr = kernel32.GlobalLock(hp) if sz > 0 else None
+                        if ptr and sz > 64:
+                            try:
+                                raw = ctypes.string_at(ptr, sz)
+                                with open(tmp_path, "wb") as f:
+                                    f.write(raw)
+                                saved_tmp = True
+                            finally:
+                                kernel32.GlobalUnlock(hp)
+                if not saved_tmp and has_bmp:
+                    hbm = user32.GetClipboardData(2)
+                    if hbm:
+                        saved_tmp = self.ui.save_hbitmap_to_png(int(hbm), tmp_path)
+
+                if saved_tmp and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 64:
+                    with open(tmp_path, "rb") as f:
+                        digest = hashlib.sha256(f.read()).hexdigest()[:16]
+                    # Populate hash cache lazily for existing managed images
+                    if not self._shelf_img_hashes:
+                        for fn in os.listdir(img_dir):
+                            if fn.endswith(".png") and not fn.startswith("_tmp"):
+                                p_ex = os.path.join(img_dir, fn)
+                                try:
+                                    with open(p_ex, "rb") as fe:
+                                        self._shelf_img_hashes[hashlib.sha256(fe.read()).hexdigest()[:16]] = p_ex
+                                except OSError:
+                                    pass
+                    if digest in self._shelf_img_hashes and os.path.exists(self._shelf_img_hashes[digest]):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                        added_img = self._add_image_path_to_shelf(self._shelf_img_hashes[digest])
+                    else:
+                        now = datetime.datetime.now()
+                        final_path = os.path.join(img_dir, f"clip_{now.strftime('%Y%m%d_%H%M%S')}_{digest[:4]}.png")
+                        os.replace(tmp_path, final_path)
+                        self._shelf_img_hashes[digest] = final_path
+                        added_img = self._add_image_path_to_shelf(final_path, label=f"Image {now.strftime('%H:%M:%S')}")
+
+            # 3. Text clipboard history (preserve pin state if text is already saved)
+            if not added_img and has_txt:
+                hdata = user32.GetClipboardData(13)
+                if hdata:
+                    ptr = kernel32.GlobalLock(hdata)
+                    if ptr:
+                        try:
+                            s = ctypes.wstring_at(ptr)
+                        finally:
+                            kernel32.GlobalUnlock(hdata)
+                        s = " ".join(s.split()).strip()
+                        if s:
+                            s = s[:180]
+                            was_pinned = False
+                            for c in list(self.clips):
+                                if c.text == s:
+                                    was_pinned = c.pinned
+                                    self.clips.remove(c)
+                                    break
+                            self.clips.insert(0, ClipItem(s, pinned=was_pinned))
+                            self._sort_and_save_clips(persist=False)
+                            clip_changed = True
         finally:
             user32.CloseClipboard()
+
+        if added_img:
+            self._show_toast("shelf", "Image saved to Shelf", "Open Shelf to view", -1.0, get_theme(self.cfg.theme_index).accent, 2.2)
+            if self.expanded and self.tab == 2:
+                self._render_now()
+        elif clip_changed and self.expanded and self.tab == 4:
+            self._render_now()
 
     def _copy_to_clipboard(self, text: str) -> None:
         if not user32.OpenClipboard(self.hwnd):

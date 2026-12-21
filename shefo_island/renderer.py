@@ -8,7 +8,7 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .config import AppConfig, POSITIONS, STYLES, THEMES, VERTICAL_POSITIONS, get_theme
+from .config import AppConfig, ClipItem, POSITIONS, STYLES, THEMES, VERTICAL_POSITIONS, get_theme
 from .telemetry import MediaState, SystemTelemetry, WeatherData, format_bytes, format_speed
 
 
@@ -115,12 +115,23 @@ gdiplus.GdipDrawString.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_i
 gdiplus.GdipMeasureString.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(RectF), ctypes.c_void_p, ctypes.POINTER(RectF), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
 gdiplus.GdipSetClipRect.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int]
 gdiplus.GdipCreateBitmapFromHICON.argtypes = [wt.HICON, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipCreateBitmapFromHBITMAP.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipCreateHBITMAPFromBitmap.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
 gdiplus.GdipLoadImageFromFile.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
 gdiplus.GdipDrawImageRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
 gdiplus.GdipSetInterpolationMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSaveGraphics.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
 gdiplus.GdipRestoreGraphics.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+
+
+class _GdipGUID(ctypes.Structure):
+    _fields_ = [("D1", ctypes.c_uint32), ("D2", ctypes.c_uint16), ("D3", ctypes.c_uint16), ("D4", ctypes.c_ubyte * 8)]
+
+
+_PNG_CLSID = _GdipGUID(0x557CF406, 0x1A04, 0x11D3, (ctypes.c_ubyte * 8)(0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E))
+gdiplus.GdipSaveImageToFile.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.POINTER(_GdipGUID), ctypes.c_void_p]
+_IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".ico")
 
 shell32.SHGetFileInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(SHFILEINFOW), wt.UINT, wt.UINT]
 shell32.SHGetFileInfoW.restype = ctypes.c_size_t
@@ -236,7 +247,7 @@ class RenderState:
     weather: Optional[WeatherData] = None
     toast: Optional[ToastState] = None
     timer: Optional[TimerState] = None
-    clips: List[str] = field(default_factory=list)
+    clips: List[ClipItem] = field(default_factory=list)
     volume_pct: float = 50.0
     muted: bool = False
 
@@ -268,6 +279,7 @@ class UiRenderer:
         self._last_pill = (0.0, 0.0, 0.0, 0.0)
         self._last_vol_bar: Tuple[float, float] = (0.0, 0.0)
         self._icon_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
+        self._thumb_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
         self._marquee: Dict[str, Tuple[str, float]] = {}
         self._art_img = ctypes.c_void_p()
         self._art_ver = -1
@@ -328,6 +340,10 @@ class UiRenderer:
             if bmp and bmp.value:
                 gdiplus.GdipDisposeImage(bmp)
         self._icon_cache.clear()
+        for tb in self._thumb_cache.values():
+            if tb and tb.value:
+                gdiplus.GdipDisposeImage(tb)
+        self._thumb_cache.clear()
         if self._art_img.value:
             gdiplus.GdipDisposeImage(self._art_img)
             self._art_img = ctypes.c_void_p()
@@ -1415,6 +1431,55 @@ class UiRenderer:
             else:
                 self._add_hit(tx, ty, tw, th_h, "app_tile", i)
 
+    def save_hbitmap_to_png(self, hbm: int, out_path: str) -> bool:
+        if not hbm:
+            return False
+        bmp = ctypes.c_void_p()
+        if gdiplus.GdipCreateBitmapFromHBITMAP(ctypes.c_void_p(hbm), None, ctypes.byref(bmp)) != 0 or not bmp.value:
+            return False
+        try:
+            return gdiplus.GdipSaveImageToFile(bmp, out_path, ctypes.byref(_PNG_CLSID), None) == 0
+        finally:
+            gdiplus.GdipDisposeImage(bmp)
+
+    def load_image_as_hbitmap(self, img_path: str) -> int:
+        if not img_path or not os.path.exists(img_path):
+            return 0
+        bmp = ctypes.c_void_p()
+        if gdiplus.GdipLoadImageFromFile(img_path, ctypes.byref(bmp)) != 0 or not bmp.value:
+            return 0
+        try:
+            hbm = ctypes.c_void_p()
+            if gdiplus.GdipCreateHBITMAPFromBitmap(bmp, ctypes.byref(hbm), 0xFF000000) == 0 and hbm.value:
+                return int(hbm.value)
+            return 0
+        finally:
+            gdiplus.GdipDisposeImage(bmp)
+
+    def _get_image_thumb(self, path: str) -> Optional[ctypes.c_void_p]:
+        if not path or not os.path.exists(path):
+            return None
+        if os.path.splitext(path)[1].lower() not in _IMG_EXTS:
+            return None
+        if path in self._thumb_cache:
+            return self._thumb_cache[path]
+        if len(self._thumb_cache) >= 16:
+            old_k = next(iter(self._thumb_cache))
+            old_img = self._thumb_cache.pop(old_k)
+            if old_img and old_img.value:
+                gdiplus.GdipDisposeImage(old_img)
+        img = ctypes.c_void_p()
+        if gdiplus.GdipLoadImageFromFile(path, ctypes.byref(img)) == 0 and img.value:
+            self._thumb_cache[path] = img
+            return img
+        self._thumb_cache[path] = None
+        return None
+
+    def _draw_copy_icon(self, g, cx: float, cy: float, color: int) -> None:
+        self._stroke_rrect(g, cx - 2.2, cy - 4.8, 6.2, 7.0, 1.4, color, 1.2)
+        self._fill_rrect(g, cx - 4.5, cy - 2.2, 6.2, 7.0, 1.4, 0xFF141822)
+        self._stroke_rrect(g, cx - 4.5, cy - 2.2, 6.2, 7.0, 1.4, color, 1.2)
+
     def _draw_shelf_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
         th = get_theme(st.cfg.theme_index if st.cfg else 0)
         items = st.cfg.shelf_items if st.cfg else []
@@ -1422,8 +1487,8 @@ class UiRenderer:
             self._fill_rrect(g, x, y + 6.0, w, h - 12.0, 18.0, th.card_bg)
             self._stroke_rrect(g, x, y + 6.0, w, h - 12.0, 18.0, 0x35FFFFFF, 1.2)
             cy = y + h * 0.5
-            self._text(g, "Drop files onto Shefo Island", x, cy - 22.0, w, 22.0, "title", 0xFFFFFFFF, "center")
-            self._text(g, "Drag any file here (even while collapsed) to stash it handy \u00b7 Click to open",
+            self._text(g, "Drop files or copy images", x, cy - 22.0, w, 22.0, "title", 0xFFFFFFFF, "center")
+            self._text(g, "Drag files here or copy any screenshot/image \u00b7 Click to open",
                        x + 16.0, cy + 2.0, w - 32.0, 20.0, "small", 0x98EBEBF5, "center")
             return
 
@@ -1433,27 +1498,55 @@ class UiRenderer:
         self._fill_rrect(g, x + w - 64.0, y, 64.0, 22.0, 10.0, 0x35EF4444 if st.hover_id == "shelf_clear" else 0x16FFFFFF)
         self._text(g, "Clear", x + w - 64.0, y, 64.0, 22.0, "smallb", 0xFFFFFFFF, "center")
 
-        cols, gap = 2, 8.0
+        cols, gap = 2, 7.0
         top = y + 28.0
         tw = (w - gap) * 0.5
-        th_h = 42.0
+        th_h = 44.0
         for i, it in enumerate(items[:6]):
             r, c = divmod(i, cols)
             tx, ty = x + c * (tw + gap), top + r * (th_h + gap)
+            is_img = (not it.is_dir) and (os.path.splitext(it.full_path)[1].lower() in _IMG_EXTS)
             hov = (st.hover_id == "shelf_item" and st.hover_index == i)
             self._fill_rrect(g, tx, ty, tw, th_h, 12.0, 0x20FFFFFF if hov else th.card_bg)
             self._stroke_rrect(g, tx, ty, tw, th_h, 12.0, th.card_border, 1.0)
-            self._add_hit(tx + tw - 26.0, ty + 8.0, 22.0, 26.0, "shelf_remove", i)
-            self._add_hit(tx, ty, tw - 26.0, th_h, "shelf_item", i)
+            # Register action buttons BEFORE shelf_item so hit_test matches buttons first!
+            if is_img:
+                self._add_hit(tx + tw - 48.0, ty + 10.0, 22.0, 24.0, "shelf_copy", i)
+            self._add_hit(tx + tw - 24.0, ty + 10.0, 20.0, 24.0, "shelf_remove", i)
+            self._add_hit(tx, ty, tw - (48.0 if is_img else 26.0), th_h, "shelf_item", i)
 
-            self._fill_rrect(g, tx + 8.0, ty + 8.0, 26.0, 26.0, 7.0, 0x33F59E0B if it.is_dir else th.accent_soft)
-            self._text(g, "D" if it.is_dir else "F", tx + 8.0, ty + 8.0, 26.0, 26.0, "smallb",
-                       0xFFF59E0B if it.is_dir else th.accent, "center")
-            self._text(g, it.name, tx + 40.0, ty + 4.0, tw - 70.0, 18.0, "bold", 0xFFFFFFFF, "left")
-            meta = "Folder" if it.is_dir else format_bytes(it.size_bytes)
-            self._text(g, meta, tx + 40.0, ty + 22.0, tw - 70.0, 16.0, "tiny", 0x8CEBEBF5, "left")
+            if is_img:
+                thumb = self._get_image_thumb(it.full_path)
+                if thumb and thumb.value:
+                    state = ctypes.c_uint32(0)
+                    gdiplus.GdipSaveGraphics(g, ctypes.byref(state))
+                    cp = self._make_rrect_path(tx + 6.0, ty + 6.0, 32.0, 32.0, 7.0)
+                    gdiplus.GdipSetClipPath(g, cp, 1)
+                    gdiplus.GdipSetInterpolationMode(g, 7)
+                    gdiplus.GdipDrawImageRect(g, thumb, tx + 6.0, ty + 6.0, 32.0, 32.0)
+                    gdiplus.GdipDeletePath(cp)
+                    gdiplus.GdipRestoreGraphics(g, state)
+                    self._stroke_rrect(g, tx + 6.0, ty + 6.0, 32.0, 32.0, 7.0, _with_alpha(th.accent, 0.35), 0.9)
+                else:
+                    self._fill_rrect(g, tx + 6.0, ty + 6.0, 32.0, 32.0, 7.0, th.accent_soft)
+                    self._text(g, "IMG", tx + 6.0, ty + 6.0, 32.0, 32.0, "tiny", th.accent, "center")
+                txt_x, txt_w = tx + 44.0, tw - 94.0
+                meta = "Image \u00b7 " + format_bytes(it.size_bytes)
+                cp_hov = (st.hover_id == "shelf_copy" and st.hover_index == i)
+                if cp_hov:
+                    self._fill_rrect(g, tx + tw - 48.0, ty + 11.0, 22.0, 22.0, 6.0, _with_alpha(th.accent, 0.22))
+                self._draw_copy_icon(g, tx + tw - 37.0, ty + 22.0, th.accent if cp_hov else 0xB8FFFFFF)
+            else:
+                self._fill_rrect(g, tx + 8.0, ty + 9.0, 26.0, 26.0, 7.0, 0x33F59E0B if it.is_dir else th.accent_soft)
+                self._text(g, "D" if it.is_dir else "F", tx + 8.0, ty + 9.0, 26.0, 26.0, "smallb",
+                           0xFFF59E0B if it.is_dir else th.accent, "center")
+                txt_x, txt_w = tx + 40.0, tw - 68.0
+                meta = "Folder" if it.is_dir else format_bytes(it.size_bytes)
+
+            self._text(g, it.name, txt_x, ty + 5.0, txt_w, 18.0, "bold", 0xFFFFFFFF, "left")
+            self._text(g, meta, txt_x, ty + 23.0, txt_w, 16.0, "tiny", 0x8CEBEBF5, "left")
             rm_col = 0xFFFF453A if (st.hover_id == "shelf_remove" and st.hover_index == i) else 0x88FFFFFF
-            self._text(g, "\u00d7", tx + tw - 26.0, ty + 8.0, 22.0, 26.0, "bold", rm_col, "center")
+            self._text(g, "\u00d7", tx + tw - 24.0, ty + 10.0, 20.0, 24.0, "bold", rm_col, "center")
 
     def _draw_timer_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
         if not st.timer:
@@ -1506,7 +1599,7 @@ class UiRenderer:
         th = get_theme(st.cfg.theme_index if st.cfg else 0)
         gap = 10.0
         tw = w - gap * 2.0
-        c1w, c2w, c3w = tw * 0.42, tw * 0.30, tw * 0.28
+        c1w, c2w, c3w = tw * 0.40, tw * 0.27, tw * 0.33
         c1x, c2x, c3x = x, x + c1w + gap, x + c1w + gap + c2w + gap
 
         for cx, cw in ((c1x, c1w), (c2x, c2w), (c3x, c3w)):
@@ -1641,13 +1734,32 @@ class UiRenderer:
         if not st.clips:
             self._text(g, "Copy text to save it", c3x + 8.0, y + 66.0, c3w - 16.0, 22.0, "small", 0x6CEBEBF5, "center")
         else:
+            pin_accent = 0xFF30D158 if th.name == "Dark" else th.accent
             cy_c = y + 32.0
-            for i, txt in enumerate(st.clips[:5]):
-                self._add_hit(c3x + 8.0, cy_c, c3w - 16.0, 23.0, "clip_item", i)
-                hov = (st.hover_id == "clip_item" and st.hover_index == i)
-                self._fill_rrect(g, c3x + 8.0, cy_c, c3w - 16.0, 23.0, 7.0, 0x24FFFFFF if hov else 0x0FFFFFFF)
-                self._text(g, txt, c3x + 14.0, cy_c, c3w - 28.0, 23.0, "small", 0xE6FFFFFF, "left")
-                cy_c += 26.0
+            rx_c = c3x + 7.0
+            rw_c = c3w - 14.0
+            for i, item in enumerate(st.clips[:5]):
+                # Register action buttons BEFORE clip_item so hit_test matches Pin/Delete first!
+                self._add_hit(rx_c + rw_c - 18.0, cy_c + 2.0, 17.0, 20.0, "clip_delete", i)
+                self._add_hit(rx_c + rw_c - 36.0, cy_c + 2.0, 18.0, 20.0, "clip_pin", i)
+                self._add_hit(rx_c, cy_c, rw_c - 37.0, 24.0, "clip_item", i)
+                hov_row = (st.hover_id == "clip_item" and st.hover_index == i)
+                hov_pin = (st.hover_id == "clip_pin" and st.hover_index == i)
+                hov_del = (st.hover_id == "clip_delete" and st.hover_index == i)
+                bg = _with_alpha(pin_accent, 0.14) if item.pinned else (0x24FFFFFF if hov_row else 0x0FFFFFFF)
+                self._fill_rrect(g, rx_c, cy_c, rw_c, 24.0, 7.0, bg)
+                if item.pinned:
+                    self._stroke_rrect(g, rx_c, cy_c, rw_c, 24.0, 7.0, _with_alpha(pin_accent, 0.38), 0.85)
+                self._text(g, item.text, rx_c + 6.0, cy_c, rw_c - 44.0, 24.0, "small", 0xF0FFFFFF if item.pinned else 0xE6FFFFFF, "left")
+                if hov_pin:
+                    self._fill_rrect(g, rx_c + rw_c - 36.0, cy_c + 3.0, 18.0, 18.0, 5.0, 0x20FFFFFF)
+                pcol = pin_accent if item.pinned else (0xFFFFFFFF if hov_pin else 0x72FFFFFF)
+                self._draw_pin_icon(g, rx_c + rw_c - 27.0, cy_c + 12.0, 3.6, item.pinned, pcol)
+                if hov_del:
+                    self._fill_rrect(g, rx_c + rw_c - 18.0, cy_c + 3.0, 17.0, 18.0, 5.0, 0x28FF453A)
+                dcol = 0xFFFF453A if hov_del else 0x6CFFFFFF
+                self._text(g, "\u00d7", rx_c + rw_c - 18.0, cy_c + 1.0, 17.0, 22.0, "bold", dcol, "center")
+                cy_c += 27.0
 
     def _draw_settings_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
         if not st.cfg:
