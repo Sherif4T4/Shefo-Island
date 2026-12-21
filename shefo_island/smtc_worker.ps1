@@ -1,8 +1,28 @@
 param(
-    [string]$ArtDir = "$env:LOCALAPPDATA\ShefoIsland"
+    [string]$ArtDir = "$env:LOCALAPPDATA\ShefoIsland",
+    [int]$ParentPid = 0
 )
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+if ($ParentPid -le 0) {
+    try {
+        $selfProc = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
+        if ($selfProc -and $selfProc.ParentProcessId) {
+            $ParentPid = [int]$selfProc.ParentProcessId
+        }
+    } catch {}
+}
+
+function Write-OutputLine([string]$line) {
+    try {
+        [Console]::Out.WriteLine($line)
+        [Console]::Out.Flush()
+        return $true
+    } catch {
+        return $false
+    }
+}
 
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -30,6 +50,9 @@ $artVer = 0
 $artPath = ""
 
 while ($true) {
+    if ($ParentPid -gt 0 -and -not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+        break
+    }
     try {
         $sess = $mgr.GetCurrentSession()
         if ($null -ne $sess) {
@@ -85,15 +108,12 @@ while ($true) {
                 art_ver = $artVer
                 art     = $artPath
             }
-            [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
-            [Console]::Out.Flush()
+            if (-not (Write-OutputLine ($obj | ConvertTo-Json -Compress))) { break }
         } else {
-            [Console]::Out.WriteLine('{"has":false,"playing":false}')
-            [Console]::Out.Flush()
+            if (-not (Write-OutputLine '{"has":false,"playing":false}')) { break }
         }
     } catch {
-        [Console]::Out.WriteLine('{"has":false,"playing":false}')
-        [Console]::Out.Flush()
+        if (-not (Write-OutputLine '{"has":false,"playing":false}')) { break }
     }
     Start-Sleep -Milliseconds 350
 }

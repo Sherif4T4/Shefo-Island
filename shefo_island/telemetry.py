@@ -537,7 +537,18 @@ class TelemetryManager:
             try:
                 flags = 0x08000000  # CREATE_NO_WINDOW
                 proc = subprocess.Popen(
-                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-ArtDir", art_dir],
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        script,
+                        "-ArtDir",
+                        art_dir,
+                        "-ParentPid",
+                        str(os.getpid()),
+                    ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
