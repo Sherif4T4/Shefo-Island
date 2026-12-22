@@ -9,7 +9,8 @@ import time
 from typing import List, Optional
 
 from .config import (
-    AppConfig, ClipItem, POSITIONS, STYLES, VERTICAL_POSITIONS, QuickApp, ShelfItem,
+    AppConfig, ClipItem, DEFAULT_EXP_H, DEFAULT_EXP_W, MAX_EXP_H, MAX_EXP_W,
+    MIN_EXP_H, MIN_EXP_W, POSITIONS, STYLES, VERTICAL_POSITIONS, QuickApp, ShelfItem,
     get_data_dir, get_icon_path, get_theme, load_config, save_config, set_startup_enabled,
 )
 from .renderer import RenderState, SpringVal, TimerState, ToastState, UiRenderer
@@ -279,6 +280,14 @@ class IslandApp:
         self.drag_start_off_x = 0
         self.drag_start_off_y = 0
         self.drag_moved = False
+        self.resize_mode = False
+        self.resizing_edge = ""
+        self.resize_start_x = 0
+        self.resize_start_y = 0
+        self.resize_start_w = DEFAULT_EXP_W
+        self.resize_start_h = DEFAULT_EXP_H
+        self.resize_start_off_x = 0
+        self.resize_start_off_y = 0
         self._click_out_watching = False
         self._prev_mouse_down = False
 
@@ -308,8 +317,9 @@ class IslandApp:
             user32.ReleaseDC(None, hdc)
         self.dpi_scale = max(1.0, dpi / 96.0)
 
-        w = int(math.ceil(UiRenderer.CANVAS_W * self.dpi_scale))
-        h = int(math.ceil(UiRenderer.CANVAS_H * self.dpi_scale))
+        self.ui.ensure_canvas(self.cfg.expanded_w, self.cfg.expanded_h)
+        w = int(math.ceil(self.ui.canvas_w * self.dpi_scale))
+        h = int(math.ceil(self.ui.canvas_h * self.dpi_scale))
 
         # WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         ex_style = 0x00080000 | 0x00000008 | 0x00000080 | 0x08000000
@@ -380,8 +390,8 @@ class IslandApp:
         mi.cbSize = ctypes.sizeof(MONITORINFO)
         user32.GetMonitorInfoW(mon, ctypes.byref(mi))
 
-        w = int(math.ceil(UiRenderer.CANVAS_W * self.dpi_scale))
-        h = int(math.ceil(UiRenderer.CANVAS_H * self.dpi_scale))
+        w = int(math.ceil(self.ui.canvas_w * self.dpi_scale))
+        h = int(math.ceil(self.ui.canvas_h * self.dpi_scale))
         mon_w = mi.rcMonitor.right - mi.rcMonitor.left
         mon_h = mi.rcWork.bottom - mi.rcWork.top
         pos = self.cfg.position or "top_center"
@@ -429,7 +439,7 @@ class IslandApp:
             user32.KillTimer(self.hwnd, TIMER_CLICK_OUT)
 
     def _tick_click_out(self) -> None:
-        if not self.expanded or self.pinned or self.dragging_vol or self.dragging_pos:
+        if not self.expanded or self.pinned or self.dragging_vol or self.dragging_pos or self.resizing_edge:
             self._sync_click_out_watcher()
             return
         down = bool((user32.GetAsyncKeyState(0x01) & 0x8000) or (user32.GetAsyncKeyState(0x02) & 0x8000))
@@ -437,15 +447,19 @@ class IslandApp:
             pt = wt.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             px, py, pw, ph = self.ui.get_last_pill()
-            left = self.win_x + px * self.dpi_scale
-            top = self.win_y + round(self.sp_app_y.cur * self.dpi_scale) + py * self.dpi_scale
-            right = left + pw * self.dpi_scale
-            bottom = top + ph * self.dpi_scale
+            pad_out = (14.0 if self.resize_mode else 0.0) * self.dpi_scale
+            left = self.win_x + px * self.dpi_scale - pad_out
+            top = self.win_y + round(self.sp_app_y.cur * self.dpi_scale) + py * self.dpi_scale - pad_out
+            right = self.win_x + (px + pw) * self.dpi_scale + pad_out
+            bottom = self.win_y + round(self.sp_app_y.cur * self.dpi_scale) + (py + ph) * self.dpi_scale + (38.0 * self.dpi_scale if self.resize_mode else 0.0)
             if not (left <= pt.x <= right and top <= pt.y <= bottom):
+                self.resize_mode = False
                 self.expanded = False
                 self.apps_edit = False
                 self.hover_expand_at = 0.0
                 self.hover_collapse_at = 0.0
+                self.ui.ensure_canvas(self.cfg.expanded_w, self.cfg.expanded_h, shrink_ok=True)
+                self._update_window_pos()
                 self._sync_click_out_watcher()
                 self._compute_targets()
                 self._start_anim()
@@ -465,7 +479,9 @@ class IslandApp:
         is_min = (self.cfg.style == "minimal")
         if self.expanded or self.pinned:
             self.mode = "expanded"
-            self.sp_w.target, self.sp_h.target, self.sp_r.target = 640.0, 288.0, (18.0 if is_min else 30.0)
+            self.sp_w.target = float(self.cfg.expanded_w)
+            self.sp_h.target = float(self.cfg.expanded_h)
+            self.sp_r.target = 18.0 if is_min else 30.0
             self.sp_morph.target = 1.0
         elif self.vscode_active and self.cfg.vscode_mode == "thin" and not has_toast:
             self.mode = "thin"
@@ -580,6 +596,8 @@ class IslandApp:
             morph_t=max(0.0, min(1.0, self.sp_morph.cur)),
             hover_id=self.hover_id,
             hover_index=self.hover_index,
+            resize_mode=self.resize_mode,
+            resizing_edge=self.resizing_edge,
             cfg=self.cfg,
             sys=self.sys,
             media=self.media,
@@ -604,7 +622,7 @@ class IslandApp:
                 self.expanded = True
         if self.hover_collapse_at > 0 and now >= self.hover_collapse_at:
             self.hover_collapse_at = 0.0
-            if not self.hovering and not self.pinned and not self.dragging_vol and not self.dragging_pos:
+            if not self.hovering and not self.pinned and not self.resize_mode and not self.resizing_edge and not self.dragging_vol and not self.dragging_pos:
                 self.expanded = False
                 self.apps_edit = False
 
@@ -811,6 +829,20 @@ class IslandApp:
         elif not self.anim_running:
             self._render_now()
 
+    def _apply_cursor(self) -> None:
+        key = self.resizing_edge or self.hover_id
+        if key in ("left", "right", "resize_left", "resize_right"):
+            cid = 32644  # IDC_SIZEWE
+        elif key in ("top", "bottom", "resize_top", "resize_bottom"):
+            cid = 32645  # IDC_SIZENS
+        elif key in ("br", "resize_br"):
+            cid = 32642  # IDC_SIZENWSE
+        elif key and key != "pill_body":
+            cid = 32649  # IDC_HAND
+        else:
+            cid = 32512  # IDC_ARROW
+        user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(cid)))
+
     # ---------- Mouse & Drag ----------
     def _on_mouse_move(self, px: int, py: int) -> None:
         if not self.tracking_mouse:
@@ -819,6 +851,85 @@ class IslandApp:
             self.tracking_mouse = True
 
         dx, dy = px / self.dpi_scale, py / self.dpi_scale
+
+        if self.resizing_edge:
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            ddx = (pt.x - self.resize_start_x) / self.dpi_scale
+            ddy = (pt.y - self.resize_start_y) / self.dpi_scale
+            sw, sh = float(self.resize_start_w), float(self.resize_start_h)
+            nw, nh = sw, sh
+            edge = self.resizing_edge
+            pos = self.cfg.position or "top_center"
+            is_vert = (self.cfg.orientation == "vertical")
+
+            if edge == "right":
+                nw = sw + ddx
+            elif edge == "left":
+                nw = sw - ddx
+            elif edge == "bottom":
+                nh = sh + ddy
+            elif edge == "top":
+                nh = sh - ddy
+            elif edge == "br":
+                nw = sw + ddx
+                nh = sh + ddy
+
+            nw = max(float(MIN_EXP_W), min(float(MAX_EXP_W), nw))
+            nh = max(float(MIN_EXP_H), min(float(MAX_EXP_H), nh))
+            dw = nw - sw
+            dh = nh - sh
+
+            # Keep opposite edge anchored smoothly while resizing
+            new_off_x = float(self.resize_start_off_x)
+            new_off_y = float(self.resize_start_off_y)
+            if edge == "left":
+                if is_vert and pos.startswith("right_"):
+                    pass
+                elif (not is_vert) and pos.endswith("_right"):
+                    pass
+                elif (not is_vert) and pos.endswith("_left"):
+                    new_off_x -= dw
+                else:
+                    new_off_x -= dw * 0.5
+            elif edge in ("right", "br"):
+                if is_vert and pos.startswith("right_"):
+                    new_off_x += dw
+                elif (not is_vert) and pos.endswith("_right"):
+                    new_off_x += dw
+                elif (not is_vert) and pos.endswith("_left"):
+                    pass
+                else:
+                    new_off_x += dw * 0.5
+
+            if edge == "top":
+                if is_vert and pos.endswith("_bottom"):
+                    pass
+                elif (not is_vert) and pos.startswith("bottom_"):
+                    pass
+                elif is_vert and (not pos.endswith("_top")):
+                    new_off_y -= dh * 0.5
+                else:
+                    new_off_y -= dh
+            elif edge in ("bottom", "br"):
+                if is_vert and pos.endswith("_bottom"):
+                    new_off_y += dh
+                elif (not is_vert) and pos.startswith("bottom_"):
+                    new_off_y += dh
+                elif is_vert and (not pos.endswith("_top")):
+                    new_off_y += dh * 0.5
+
+            self.cfg.expanded_w = int(round(nw))
+            self.cfg.expanded_h = int(round(nh))
+            self.cfg.offset_x = int(round(new_off_x))
+            self.cfg.offset_y = int(round(new_off_y))
+            self.sp_w.reset(float(self.cfg.expanded_w))
+            self.sp_h.reset(float(self.cfg.expanded_h))
+            self.ui.ensure_canvas(self.cfg.expanded_w, self.cfg.expanded_h)
+            self._update_window_pos()
+            self._apply_cursor()
+            self._render_now()
+            return
 
         if self.dragging_pos:
             pt = wt.POINT()
@@ -857,7 +968,7 @@ class IslandApp:
         else:
             self.hovering = False
             self.hover_expand_at = 0.0
-            if self.expanded and not self.pinned and self.hover_collapse_at == 0.0:
+            if self.expanded and not self.pinned and not self.resize_mode and not self.resizing_edge and self.hover_collapse_at == 0.0:
                 self.hover_collapse_at = now + 0.38
                 self._start_anim()
 
@@ -865,8 +976,7 @@ class IslandApp:
         nidx = hit.index if hit else -1
         if nid != self.hover_id or nidx != self.hover_index:
             self.hover_id, self.hover_index = nid, nidx
-            clickable = bool(nid and nid != "pill_body")
-            user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(32649 if clickable else 32512)))  # HAND / ARROW
+            self._apply_cursor()
             if not self.anim_running:
                 self._render_now()
 
@@ -875,7 +985,7 @@ class IslandApp:
         self.hovering = False
         self.hover_expand_at = 0.0
         self.hover_id, self.hover_index = "", -1
-        if self.expanded and not self.pinned and not self.dragging_vol and not self.dragging_pos:
+        if self.expanded and not self.pinned and not self.resize_mode and not self.resizing_edge and not self.dragging_vol and not self.dragging_pos:
             self.hover_collapse_at = time.monotonic() + 0.38
             self._start_anim()
         elif not self.anim_running:
@@ -914,6 +1024,38 @@ class IslandApp:
             self.apps_edit = False
         elif hid == "pin":
             self.pinned = not self.pinned
+        elif hid == "resize_mode":
+            self.resize_mode = not self.resize_mode
+            if self.resize_mode:
+                self.expanded = True
+                self.hover_collapse_at = 0.0
+            else:
+                self.ui.ensure_canvas(self.cfg.expanded_w, self.cfg.expanded_h, shrink_ok=True)
+                self._update_window_pos()
+            self._compute_targets()
+            self._start_anim()
+        elif hid == "resize_reset":
+            self.cfg.expanded_w = DEFAULT_EXP_W
+            self.cfg.expanded_h = DEFAULT_EXP_H
+            save_config(self.cfg)
+            self.ui.ensure_canvas(self.cfg.expanded_w, self.cfg.expanded_h, shrink_ok=True)
+            self._update_window_pos()
+            self._compute_targets()
+            self._start_anim()
+        elif hid in ("resize_left", "resize_right", "resize_top", "resize_bottom", "resize_br"):
+            self.resizing_edge = hid[7:]
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            self.resize_start_x = pt.x
+            self.resize_start_y = pt.y
+            self.resize_start_w = self.cfg.expanded_w
+            self.resize_start_h = self.cfg.expanded_h
+            self.resize_start_off_x = self.cfg.offset_x
+            self.resize_start_off_y = self.cfg.offset_y
+            user32.SetCapture(self.hwnd)
+            self._apply_cursor()
+            self._render_now()
+            return
         elif hid == "lyrics_pin":
             # Media-tab own pin: sticks ONLY the collapsed media/lyrics notch (not the whole expanded card!)
             self.cfg.lyrics_pinned = not self.cfg.lyrics_pinned
@@ -1110,6 +1252,15 @@ class IslandApp:
         self._render_now()
 
     def _on_mouse_up(self) -> None:
+        if self.resizing_edge:
+            user32.ReleaseCapture()
+            self.resizing_edge = ""
+            save_config(self.cfg)
+            self.ui.ensure_canvas(self.cfg.expanded_w, self.cfg.expanded_h, shrink_ok=True)
+            self._update_window_pos()
+            self._apply_cursor()
+            self._render_now()
+            return
         if self.dragging_pos:
             user32.ReleaseCapture()
             self.dragging_pos = False
@@ -1531,6 +1682,10 @@ class IslandApp:
             elif msg == WM_LBUTTONUP:
                 self._on_mouse_up()
                 return 0
+            elif msg == 0x0020:  # WM_SETCURSOR
+                if (lp & 0xFFFF) == 1:  # HTCLIENT
+                    self._apply_cursor()
+                    return 1
             elif msg == WM_MOUSEWHEEL:
                 delta = _signed_hiword(wp)
                 if delta == 0:
