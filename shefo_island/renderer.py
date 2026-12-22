@@ -88,6 +88,7 @@ gdiplus.GdipSetSolidFillColor.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
 gdiplus.GdipDeleteBrush.argtypes = [ctypes.c_void_p]
 gdiplus.GdipCreateLineBrush.argtypes = [ctypes.POINTER(PointF), ctypes.POINTER(PointF), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipCreatePen1.argtypes = [ctypes.c_uint32, ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipCreatePen2.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipSetPenStartCap.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetPenEndCap.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetPenLineJoin.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -954,12 +955,24 @@ class UiRenderer:
         sty = st.style or "pill"
         is_oled = (th.name == "OLED" and not th.is_light)
 
-        # Outer shadow / Neon bloom
-        if sty == "neon":
+        # Outer shadow / Neon bloom / Aura halo
+        if sty == "aura":
+            for i, a_bl in ((4, 0.06), (3, 0.10), (2, 0.16), (1, 0.24)):
+                ex = i * 2.6
+                self._fill_rrect(g, x - ex, y - ex * 0.45, w + ex * 1.85, h + ex * 1.15, r + ex * 0.65,
+                                 _with_alpha(th.accent_strong if th.is_light else th.accent, a_bl), flat)
+                self._fill_rrect(g, x - ex * 0.55, y + ex * 0.2, w + ex * 1.7, h + ex * 1.05, r + ex * 0.65,
+                                 _with_alpha(th.accent2_strong if th.is_light else th.accent2, a_bl), flat)
+        elif sty == "neon":
             for i, a_bl in ((3, 0.08), (2, 0.14), (1, 0.24)):
                 ex = i * 2.8
                 self._fill_rrect(g, x - ex, y - ex * 0.5, w + ex * 2.0, h + ex * 1.4, r + ex * 0.65,
                                  _with_alpha(th.accent_strong if th.is_light else th.accent, a_bl), flat)
+        elif sty == "dot" and st.mode == "dot":
+            self._fill_rrect(g, x - 3.5, y - 2.0, w + 7.0, h + 7.0, r + 3.5,
+                             _with_alpha(th.accent_strong if th.is_light else th.accent, 0.14), flat)
+            self._fill_rrect(g, x - 1.5, y + 1.0, w + 3.0, h + 3.0, r + 1.5,
+                             0x14302418 if th.is_light else 0x26000000, flat)
         elif sty == "minimal":
             sh_base = 0x302418 if th.is_light else 0x000000
             yo_step = 0.55 if h <= 60.0 else 0.9
@@ -1002,8 +1015,11 @@ class UiRenderer:
         gdiplus.GdipDeleteBrush(lb)
 
         # Soft corner blooms matching Soft Modern UI radial glows
-        if sty != "minimal" and not is_oled:
-            g1_a = 0.55 if st.mode in ("expanded", "peek") else 0.42
+        if sty != "minimal" and (not is_oled or sty == "aura"):
+            if sty == "aura":
+                g1_a = 0.85 if st.mode in ("expanded", "peek") else 0.72
+            else:
+                g1_a = 0.55 if st.mode in ("expanded", "peek") else 0.42
             g1 = ctypes.c_void_p()
             gp1, gp2 = PointF(x, y), PointF(x + w * 0.65, y + h * 0.75)
             gdiplus.GdipCreateLineBrush(ctypes.byref(gp1), ctypes.byref(gp2),
@@ -1031,25 +1047,48 @@ class UiRenderer:
         gdiplus.GdipDeletePath(clip_path)
 
         # Crisp border tailored per style
-        if sty == "neon":
-            border_col = _with_alpha(th.accent_strong if th.is_light else th.accent, 0.90)
-            border_w = 1.7
-        elif sty == "glass":
-            border_col = 0x80FFFFFF if th.is_light else 0x4CFFFFFF
-            border_w = 1.2
-        elif sty == "minimal":
-            border_col = th.border
-            border_w = 0.9
+        if sty == "aura":
+            bp = self._make_rrect_path(x + 0.9, y + 0.9, max(1.0, w - 1.8), max(1.0, h - 1.8), max(1.0, r - 0.9), flat)
+            gb = ctypes.c_void_p()
+            gp1, gp2 = PointF(x, y), PointF(x + w, y + h)
+            c_a1 = th.accent_strong if th.is_light else th.accent
+            c_a2 = th.accent2_strong if th.is_light else th.accent2
+            if c_a1 == c_a2 or th.name == "Dark":
+                c_a2 = 0xFF8EC5FF if not th.is_light else 0xFF64748B
+            gdiplus.GdipCreateLineBrush(ctypes.byref(gp1), ctypes.byref(gp2),
+                                        _with_alpha(c_a1, 0.95), _with_alpha(c_a2, 0.95), 3, ctypes.byref(gb))
+            pen_a = ctypes.c_void_p()
+            gdiplus.GdipCreatePen2(gb, ctypes.c_float(1.9), 2, ctypes.byref(pen_a))
+            gdiplus.GdipDrawPath(g, pen_a, bp)
+            gdiplus.GdipDeletePen(pen_a)
+            gdiplus.GdipDeleteBrush(gb)
+            gdiplus.GdipDeletePath(bp)
+            if h >= 28.0:
+                self._stroke_rrect(g, x + 2.2, y + 2.2, max(1.0, w - 4.4), max(1.0, h - 4.4),
+                                   max(1.0, r - 2.2), _with_alpha(0xFFFFFFFF, 0.16 if not th.is_light else 0.35), 0.8, flat)
         else:
-            border_col = th.border
-            border_w = 1.0
-        if st.mode == "toast" and st.toast and st.toast.kind in ("wifi_off", "wifi_on"):
-            border_col = _with_alpha(st.toast.accent, 0.85)
-            border_w = 1.5
-        self._stroke_rrect(g, x + 0.5, y + 0.5, w - 1.0, h - 1.0, max(1.0, r - 0.5), border_col, border_w, flat)
-        if sty == "neon" and h >= 28.0:
-            self._stroke_rrect(g, x + 1.9, y + 1.9, w - 3.8, h - 3.8, max(1.0, r - 1.9),
-                               _with_alpha(th.accent2_strong if th.is_light else th.accent2, 0.36), 0.9, flat)
+            if sty == "neon":
+                border_col = _with_alpha(th.accent_strong if th.is_light else th.accent, 0.90)
+                border_w = 1.7
+            elif sty == "glass":
+                border_col = 0x80FFFFFF if th.is_light else 0x4CFFFFFF
+                border_w = 1.2
+            elif sty == "minimal":
+                border_col = th.border
+                border_w = 0.9
+            else:
+                border_col = th.border
+                border_w = 1.0
+            if st.mode == "toast" and st.toast and st.toast.kind in ("wifi_off", "wifi_on"):
+                border_col = _with_alpha(st.toast.accent, 0.85)
+                border_w = 1.5
+            self._stroke_rrect(g, x + 0.5, y + 0.5, w - 1.0, h - 1.0, max(1.0, r - 0.5), border_col, border_w, flat)
+            if sty == "neon" and h >= 28.0:
+                self._stroke_rrect(g, x + 1.9, y + 1.9, w - 3.8, h - 3.8, max(1.0, r - 1.9),
+                                   _with_alpha(th.accent2_strong if th.is_light else th.accent2, 0.36), 0.9, flat)
+
+        if sty == "thin_line" and h >= 120.0:
+            self._fill_rrect(g, x + (w - 42.0) * 0.5, y + 4.5, 42.0, 2.8, 1.4, _with_alpha(th.accent_strong, 0.55))
 
         # Privacy dots (orange=mic, green=camera)
         if st.sys and (st.sys.mic_in_use or st.sys.cam_in_use):
@@ -2195,19 +2234,21 @@ class UiRenderer:
             self._stroke_circle(g, sx + 15.0, sy + 10.0, 4.8, th.card_bg, 1.1)
             self._text(g, t.name, sx + 23.0, sy, sw_w - 26.0, 20.0, pal_font, th.text if sel else th.muted, "left")
 
-        # Row 2: 5 Island Styles (Pill / Notch / Glass / Neon / Minimal)
+        # Row 2: 8 Island Styles (Pill / Notch / Thin Line / Dot / Glass / Aura / Neon / Minimal)
         py_sty = y + 51.0
         self._text(g, "STYLE", x, py_sty, 58.0, 22.0, "tiny", th.faint, "left")
-        st_w = (rw - (len(STYLES) - 1) * 6.0) / len(STYLES)
+        st_gap = 5.0
+        st_w = (rw - (len(STYLES) - 1) * st_gap) / len(STYLES)
+        st_font = "tiny" if st_w < 74.0 else "smallb"
         for i, (skey, slabel) in enumerate(STYLES):
-            sx = tx + i * (st_w + 6.0)
+            sx = tx + i * (st_w + st_gap)
             self._add_hit(sx, py_sty, st_w, 22.0, "style", i)
             sel_s = (st.cfg.style == skey)
             hov_s = (st.hover_id == "style" and st.hover_index == i)
             self._fill_rrect(g, sx, py_sty, st_w, 22.0, 11.0, th.accent if sel_s else (th.panel if hov_s else th.card_bg))
             if not sel_s:
                 self._stroke_rrect(g, sx, py_sty, st_w, 22.0, 11.0, th.border, 1.0)
-            self._text(g, slabel, sx, py_sty, st_w, 22.0, "smallb", th.on_accent if sel_s else th.text, "center")
+            self._text(g, slabel, sx, py_sty, st_w, 22.0, st_font, th.on_accent if sel_s else th.text, "center")
 
         # Row 3: Mode (Dark/Light) + Orientation (Horiz/Vert) + Weather City
         py_lay = y + 79.0
@@ -2411,6 +2452,79 @@ class UiRenderer:
                          _with_alpha(th.accent, 0.88) if st.hover_id == "resize_mode" else th.accent)
         self._text(g, "Done", dn_x, bar_y + 3.0, 40.0, bar_h - 6.0, "tiny", th.on_accent, "center")
 
+    def _draw_thin(self, g, st: RenderState, px: float, py: float, pw: float, ph: float) -> None:
+        th = self._get_th(st)
+        is_sp = bool(st.media and st.media.has_media and st.media.is_playing and st.media.is_spotify)
+        is_off = bool(st.sys and (st.sys.net.link_type == "none" or not st.sys.net.internet_connected))
+        line_col = 0xFFFF453A if is_off else (0xFF1DB954 if is_sp else th.accent_strong)
+        prog = -1.0
+        if st.media and st.media.has_media and st.media.is_playing and st.media.duration_sec > 1.0:
+            prog = max(0.08, min(1.0, st.media.position_sec / st.media.duration_sec))
+        elif st.timer and st.timer.running and st.timer.total_sec > 0:
+            prog = max(0.08, min(1.0, st.timer.remaining_sec / st.timer.total_sec))
+
+        self._fill_rrect(g, px, py, pw, ph, min(pw, ph) * 0.5, _with_alpha(th.bg_bottom, 0.88))
+        if pw >= ph:
+            ix, iy = px + 10.0, py + 1.5
+            iw, ih = max(12.0, pw - 20.0), max(2.2, ph - 3.0)
+            if prog >= 0.0:
+                self._fill_rrect(g, ix, iy, iw, ih, ih * 0.5, _with_alpha(line_col, 0.28))
+                self._fill_rrect(g, ix, iy, max(ih, iw * prog), ih, ih * 0.5, _with_alpha(line_col, 0.95))
+            else:
+                self._fill_rrect(g, ix, iy, iw, ih, ih * 0.5, _with_alpha(line_col, 0.92))
+        else:
+            ix, iy = px + 1.5, py + 10.0
+            iw, ih = max(2.2, pw - 3.0), max(12.0, ph - 20.0)
+            if prog >= 0.0:
+                self._fill_rrect(g, ix, iy, iw, ih, iw * 0.5, _with_alpha(line_col, 0.28))
+                fh = max(iw, ih * prog)
+                self._fill_rrect(g, ix, iy + (ih - fh), iw, fh, iw * 0.5, _with_alpha(line_col, 0.95))
+            else:
+                self._fill_rrect(g, ix, iy, iw, ih, iw * 0.5, _with_alpha(line_col, 0.92))
+
+    def _draw_dot(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
+        th = self._get_th(st)
+        cx, cy = x + w * 0.5, y + h * 0.5
+        if st.media and st.media.has_media and st.media.is_playing:
+            ac = 0xFF1DB954 if st.media.is_spotify else th.accent_strong
+            rad = min(w, h) * 0.5 - 3.0
+            self._stroke_circle(g, cx, cy, rad, _with_alpha(ac, 0.24), 2.2)
+            if st.media.duration_sec > 1.0:
+                frac = max(0.02, min(1.0, st.media.position_sec / st.media.duration_sec))
+                pen = ctypes.c_void_p()
+                gdiplus.GdipCreatePen1(self._col(ac), ctypes.c_float(2.2), 2, ctypes.byref(pen))
+                gdiplus.GdipSetPenStartCap(pen, 2)
+                gdiplus.GdipSetPenEndCap(pen, 2)
+                gdiplus.GdipDrawArc(g, pen, cx - rad, cy - rad, rad * 2.0, rad * 2.0, -90.0, 360.0 * frac)
+                gdiplus.GdipDeletePen(pen)
+            art_sz = max(14.0, min(w, h) - 12.0)
+            if not self._draw_rounded_art(g, st.media, cx - art_sz * 0.5, cy - art_sz * 0.5, art_sz, art_sz * 0.5, ac):
+                self._fill_circle(g, cx, cy, art_sz * 0.5, th.accent_soft)
+                self._draw_music_icon(g, cx, cy, art_sz * 0.26, ac)
+            return
+
+        if st.timer and st.timer.running and st.timer.total_sec > 0:
+            ac = th.accent2_strong if (st.timer.focus_mode and not st.timer.on_break) else th.accent_strong
+            rad = min(w, h) * 0.5 - 3.5
+            self._stroke_circle(g, cx, cy, rad, _with_alpha(ac, 0.22), 2.4)
+            frac = max(0.02, min(1.0, st.timer.remaining_sec / st.timer.total_sec))
+            pen = ctypes.c_void_p()
+            gdiplus.GdipCreatePen1(self._col(ac), ctypes.c_float(2.4), 2, ctypes.byref(pen))
+            gdiplus.GdipSetPenStartCap(pen, 2)
+            gdiplus.GdipSetPenEndCap(pen, 2)
+            gdiplus.GdipDrawArc(g, pen, cx - rad, cy - rad, rad * 2.0, rad * 2.0, -90.0, 360.0 * frac)
+            gdiplus.GdipDeletePen(pen)
+            rem = st.timer.remaining_sec
+            lbl = f"{max(1, (rem + 59) // 60)}m" if rem >= 60 else f"{rem}"
+            self._text(g, lbl, x, y, w, h, "tiny", th.text, "center")
+            return
+
+        is_off = bool(st.sys and (st.sys.net.link_type == "none" or not st.sys.net.internet_connected))
+        dot_col = 0xFFFF453A if is_off else th.accent_strong
+        pulse = 0.5 + 0.5 * math.sin(st.anim_time * 2.4)
+        self._fill_circle(g, cx, cy, 8.2 + 1.8 * pulse, _with_alpha(dot_col, 0.22 + 0.12 * pulse))
+        self._fill_circle(g, cx, cy, 4.6, dot_col)
+
     # ---------- Master Render & Present ----------
     def render_and_present(self, hwnd: int, win_x: int, win_y: int, st: RenderState) -> bool:
         if not self._mem_dc.value or not self._dib.value:
@@ -2466,14 +2580,10 @@ class UiRenderer:
             cp = self._make_rrect_path(px, py, pw, ph, pr, flat_edge)
             gdiplus.GdipSetClipPath(g, cp, 0)
             if st.mode == "thin":
-                # Ultra-sleek thin handle line in VS Code (hover or click to expand!)
-                th = self._get_th(st)
-                line_col = _with_alpha(th.accent_strong, 0.90)
-                self._fill_rrect(g, px, py, pw, ph, ph * 0.5, _with_alpha(th.bg_bottom, 0.85))
-                self._fill_rrect(g, px + 14.0, py + 1.5, max(12.0, pw - 28.0), max(2.0, ph - 3.0), (ph - 3.0) * 0.5, line_col)
+                self._draw_thin(g, st, px, py, pw, ph)
                 gdiplus.GdipResetClip(g)
                 gdiplus.GdipDeletePath(cp)
-                self._add_hit(px - 8.0, max(0.0, py - 4.0), pw + 16.0, ph + 14.0, "pill_body")
+                self._add_hit(px - 10.0, max(0.0, py - 6.0), pw + 20.0, ph + 16.0, "pill_body")
             else:
                 cx_p, cy_p = px + pw * 0.5, py + ph * 0.5
                 if st.morph_t > 0.26 and pw >= 390.0 and ph >= 130.0:
@@ -2502,7 +2612,9 @@ class UiRenderer:
                             gdiplus.GdipScaleWorldTransform(g, ctypes.c_float(sc_c), ctypes.c_float(sc_c), 0)
                             gdiplus.GdipTranslateWorldTransform(g, ctypes.c_float(-cx_p), ctypes.c_float(-cy_p), 0)
                         self._alpha_mul = cmp_a
-                        if is_vert and st.mode in ("idle", "compact") and pw <= 90.0:
+                        if st.mode == "dot" and max(pw, ph) <= 64.0:
+                            self._draw_dot(g, st, px, py, pw, ph)
+                        elif is_vert and st.mode in ("idle", "compact") and pw <= 90.0:
                             self._draw_vertical_collapsed(g, st, px, py, pw, ph)
                         elif st.mode == "idle" and ph <= 64.0:
                             self._draw_idle(g, st, px, py, pw, ph)
