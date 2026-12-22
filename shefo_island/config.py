@@ -10,30 +10,165 @@ from typing import List
 @dataclass(frozen=True)
 class ThemeColors:
     name: str
-    bg_top: int       # 0xAARRGGBB
-    bg_bottom: int    # 0xAARRGGBB
-    border: int       # 0xAARRGGBB
-    accent: int       # 0xAARRGGBB
-    accent_soft: int  # 0xAARRGGBB
-    card_bg: int      # 0xAARRGGBB
-    card_border: int  # 0xAARRGGBB
-    accent2: int = 0  # optional secondary gradient color (0 = single accent)
+    bg_top: int          # --bggrad (top-left gradient start, 0xAARRGGBB)
+    bg_bottom: int       # --bg (base background)
+    panel: int           # --panel (recessed track/row fill)
+    card_bg: int         # --card (base card surface)
+    card_bg2: int        # --card2 (soft card top-left gradient surface)
+    border: int          # --line (subtle hairline border)
+    card_border: int     # card hairline border
+    text: int            # --text (primary text)
+    muted: int           # --muted (secondary text)
+    faint: int           # --faint (eyebrow / hint / subtle icons)
+    accent: int          # --sage (primary pill fill: active tab, Play, Start Timer)
+    accent_strong: int   # --sage-d (ring, bars, sparkline stroke, active dot)
+    accent_soft: int     # translucent accent tint
+    accent2: int         # --peach (warm secondary fill: Light pill, + Add, active preset, Heart-on)
+    accent2_strong: int  # --peach-d (upload speed, ping, RAM bar, weather icon)
+    on_accent: int       # crisp text/icon color drawn ON accent fills
+    on_accent2: int      # crisp text/icon color drawn ON accent2 fills
+    glow1: int           # top-left radial bloom
+    glow2: int           # bottom-right radial bloom
+    swatch1: int         # left circle in overlapping palette swatch
+    swatch2: int         # right circle in overlapping palette swatch
+    is_light: bool = False
 
 
-THEMES: List[ThemeColors] = [
-    ThemeColors("Obsidian",  0xEB0C0F18, 0xF3131826, 0x30FFFFFF, 0xFF38BDF8, 0x3638BDF8, 0x13FFFFFF, 0x1EFFFFFF),
-    ThemeColors("Dark",      0xFF000000, 0xFF020203, 0x1EFFFFFF, 0xFFFFFFFF, 0x22FFFFFF, 0x0AFFFFFF, 0x16FFFFFF),
-    ThemeColors("Midnight",  0xEB091326, 0xF310203E, 0x3480C8FF, 0xFF60A5FA, 0x3660A5FA, 0x14A0D0FF, 0x2080C8FF),
-    ThemeColors("Emerald",   0xEB091A16, 0xF30F2821, 0x306EE7B7, 0xFF34D399, 0x3634D399, 0x1380FFC8, 0x1E6EE7B7),
-    ThemeColors("Amethyst",  0xEB160E24, 0xF322153A, 0x30C4B5FD, 0xFFA78BFA, 0x36A78BFA, 0x13D0B8FF, 0x1EC4B5FD),
-    ThemeColors("Crimson",   0xEE180A0E, 0xF4260F16, 0x2EFDA4AF, 0xFFFB7185, 0x34FB7185, 0x13FFA0B0, 0x1EFDA4AF),
-    ThemeColors("Sunset",    0xEE1A120A, 0xF4281B0E, 0x2EFCD34D, 0xFFF59E0B, 0x34F59E0B, 0x13FFD080, 0x1EFCD34D),
-    ThemeColors("Carbon",    0xF509090B, 0xF8121216, 0x26FFFFFF, 0xFFE4E4E7, 0x2BFFFFFF, 0x11FFFFFF, 0x18FFFFFF),
-    ThemeColors("Cyberpunk", 0xEE0B0618, 0xF5160A2B, 0x5200F0FF, 0xFFFF2E97, 0x38FF2E97, 0x16FF2E97, 0x2C00F0FF, accent2=0xFF00F0FF),
-    ThemeColors("Aurora",    0xEB07191F, 0xF30F1B33, 0x382DD4BF, 0xFF2DD4BF, 0x362DD4BF, 0x145EEAD4, 0x24818CF8, accent2=0xFF818CF8),
-    ThemeColors("Nord",      0xF01C222E, 0xF6262E3E, 0x3488C0D0, 0xFF88C0D0, 0x3488C0D0, 0x15D8DEE9, 0x2288C0D0, accent2=0xFF81A1C1),
-    ThemeColors("Sakura",    0xEE1A0D18, 0xF5291426, 0x38F9A8D4, 0xFFF472B6, 0x36F472B6, 0x14FBCFE8, 0x24F472B6, accent2=0xFFC084FC),
+PALETTES_DARK: List[ThemeColors] = [
+    ThemeColors(
+        "Navy Lime",
+        bg_top=0xF5182740, bg_bottom=0xFA0E1626, panel=0xFF16213A, card_bg=0xFF1A2745, card_bg2=0xFF213152,
+        border=0x1AC8DCFF, card_border=0x1CC8DCFF, text=0xFFF2F6FF, muted=0xFFA9B8D4, faint=0xFF7E90B2,
+        accent=0xFFC6F16D, accent_strong=0xFFA8DD4E, accent_soft=0x28C6F16D,
+        accent2=0xFF8EC5FF, accent2_strong=0xFF6AA8E8, on_accent=0xFF14210A, on_accent2=0xFF102038,
+        glow1=0x478EC5FF, glow2=0x29C6F16D, swatch1=0xFF16233F, swatch2=0xFFC6F16D, is_light=False,
+    ),
+    ThemeColors(
+        "Sage Peach",
+        bg_top=0xF5263B30, bg_bottom=0xFA1E2E27, panel=0xFF24382E, card_bg=0xFF2B4036, card_bg2=0xFF324A3E,
+        border=0x17FFF6E8, card_border=0x1AFFF6E8, text=0xFFFFF6E8, muted=0xFFB9C8BB, faint=0xFF8FA695,
+        accent=0xFFBFE3C6, accent_strong=0xFF7FB98E, accent_soft=0x2ABFE3C6,
+        accent2=0xFFFFB89A, accent2_strong=0xFFE8956D, on_accent=0xFF1E2E27, on_accent2=0xFF1D2430,
+        glow1=0x47FFB89A, glow2=0x38BFE3C6, swatch1=0xFF24382E, swatch2=0xFFBFE3C6, is_light=False,
+    ),
+    ThemeColors(
+        "Violet Cyan",
+        bg_top=0xF5211B45, bg_bottom=0xFA17142B, panel=0xFF1F1A3A, card_bg=0xFF262052, card_bg2=0xFF2F2870,
+        border=0x1CD2C8FF, card_border=0x1ED2C8FF, text=0xFFF4F1FF, muted=0xFFB3AAD9, faint=0xFF8B82B8,
+        accent=0xFF67E8F9, accent_strong=0xFF2FC6DD, accent_soft=0x2867E8F9,
+        accent2=0xFFB7A6FF, accent2_strong=0xFF9A82F5, on_accent=0xFF0B2530, on_accent2=0xFF1B1538,
+        glow1=0x4DA78BFA, glow2=0x2E67E8F9, swatch1=0xFF2A2160, swatch2=0xFF67E8F9, is_light=False,
+    ),
+    ThemeColors(
+        "Ocean Teal",
+        bg_top=0xF512333A, bg_bottom=0xFA0C2226, panel=0xFF123036, card_bg=0xFF163A40, card_bg2=0xFF1C474E,
+        border=0x1ABEF0EB, card_border=0x1CBEF0EB, text=0xFFECFDFA, muted=0xFFA3C6C2, faint=0xFF7BA39E,
+        accent=0xFF5EEAD4, accent_strong=0xFF2DD4BF, accent_soft=0x285EEAD4,
+        accent2=0xFFFCD9A8, accent2_strong=0xFFE8B06A, on_accent=0xFF06231F, on_accent2=0xFF241B0E,
+        glow1=0x38FCD9A8, glow2=0x335EEAD4, swatch1=0xFF123A40, swatch2=0xFF5EEAD4, is_light=False,
+    ),
+    ThemeColors(
+        "Coral Rose",
+        bg_top=0xF5341C28, bg_bottom=0xFA26141C, panel=0xFF301B25, card_bg=0xFF3A2230, card_bg2=0xFF472A3B,
+        border=0x1AFFD2DC, card_border=0x1CFFD2DC, text=0xFFFFF5F2, muted=0xFFD3AEB8, faint=0xFFAB8692,
+        accent=0xFFFFB3C2, accent_strong=0xFFFB8FAB, accent_soft=0x28FFB3C2,
+        accent2=0xFFFFD6A5, accent2_strong=0xFFF0A868, on_accent=0xFF3A1220, on_accent2=0xFF2C1A0B,
+        glow1=0x3DFFD6A5, glow2=0x38FFB3C2, swatch1=0xFF3A2230, swatch2=0xFFFFB3C2, is_light=False,
+    ),
+    ThemeColors(
+        "OLED",
+        bg_top=0xFF070709, bg_bottom=0xFF000000, panel=0xFF101216, card_bg=0xFF14161B, card_bg2=0xFF1B1E24,
+        border=0x1EFFFFFF, card_border=0x1CFFFFFF, text=0xFFF8FAFC, muted=0xFFA1A1AA, faint=0xFF71717A,
+        accent=0xFF30D158, accent_strong=0xFF28BD4E, accent_soft=0x2630D158,
+        accent2=0xFFE4E4E7, accent2_strong=0xFFD4D4D8, on_accent=0xFF05200B, on_accent2=0xFF09090B,
+        glow1=0x1230D158, glow2=0x0EFFFFFF, swatch1=0xFF09090B, swatch2=0xFF30D158, is_light=False,
+    ),
+    ThemeColors(
+        "Cyberpunk",
+        bg_top=0xF5190A30, bg_bottom=0xFA0B0618, panel=0xFF160E2A, card_bg=0xFF1D1235, card_bg2=0xFF271847,
+        border=0x3800F0FF, card_border=0x2EFF2E97, text=0xFFFFF5FA, muted=0xFFCDB8E6, faint=0xFF937AB3,
+        accent=0xFFFF2E97, accent_strong=0xFFFF4DA6, accent_soft=0x2EFF2E97,
+        accent2=0xFF00F0FF, accent2_strong=0xFF00D1E0, on_accent=0xFF1E0414, on_accent2=0xFF052028,
+        glow1=0x44FF2E97, glow2=0x3800F0FF, swatch1=0xFFFF2E97, swatch2=0xFF00F0FF, is_light=False,
+    ),
+    ThemeColors(
+        "Nord",
+        bg_top=0xF5262E3E, bg_bottom=0xFA1C222E, panel=0xFF242B39, card_bg=0xFF2B3445, card_bg2=0xFF333E52,
+        border=0x1ED8DEE9, card_border=0x22D8DEE9, text=0xFFECEFF4, muted=0xFFB6C0D1, faint=0xFF8190A8,
+        accent=0xFF88C0D0, accent_strong=0xFF81A1C1, accent_soft=0x2A88C0D0,
+        accent2=0xFFEBCB8B, accent2_strong=0xFFD08770, on_accent=0xFF19222C, on_accent2=0xFF2B2112,
+        glow1=0x3088C0D0, glow2=0x2481A1C1, swatch1=0xFF2E3440, swatch2=0xFF88C0D0, is_light=False,
+    ),
 ]
+
+PALETTES_LIGHT: List[ThemeColors] = [
+    ThemeColors(
+        "Navy Lime",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFF3F7FF, panel=0xFFE6EDF9, card_bg=0xFFFFFFFF, card_bg2=0xFFEAF1FF,
+        border=0x18142850, card_border=0x16142850, text=0xFF14213D, muted=0xFF5D6F8F, faint=0xFF8798B4,
+        accent=0xFFDFF5AE, accent_strong=0xFF6DA32C, accent_soft=0x66DFF5AE,
+        accent2=0xFFCFE5FF, accent2_strong=0xFF3D78C2, on_accent=0xFF1C2B0E, on_accent2=0xFF14213D,
+        glow1=0x8CA0C8FF, glow2=0x73C6F16D, swatch1=0xFF16233F, swatch2=0xFFC6F16D, is_light=True,
+    ),
+    ThemeColors(
+        "Sage Peach",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFFFF8F0, panel=0xFFF2ECE2, card_bg=0xFFFFFFFF, card_bg2=0xFFFDF1E3,
+        border=0x1824382E, card_border=0x1624382E, text=0xFF24382E, muted=0xFF6D7D6E, faint=0xFF8F9E8F,
+        accent=0xFFCDE8D0, accent_strong=0xFF4C7A5A, accent_soft=0x66CDE8D0,
+        accent2=0xFFFFD9C0, accent2_strong=0xFFCF7A4A, on_accent=0xFF24382E, on_accent2=0xFF24382E,
+        glow1=0x78FFD9C0, glow2=0x68CDE8D0, swatch1=0xFF24382E, swatch2=0xFFBFE3C6, is_light=True,
+    ),
+    ThemeColors(
+        "Violet Cyan",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFF5F3FF, panel=0xFFEAE5FA, card_bg=0xFFFFFFFF, card_bg2=0xFFECE8FF,
+        border=0x1832236E, card_border=0x1632236E, text=0xFF241D4D, muted=0xFF6A6396, faint=0xFF938CBA,
+        accent=0xFFBFF3FB, accent_strong=0xFF0E8FA3, accent_soft=0x66BFF3FB,
+        accent2=0xFFDDD2FF, accent2_strong=0xFF6D4BD8, on_accent=0xFF12303A, on_accent2=0xFF241D4D,
+        glow1=0x99C7B6FF, glow2=0x8096EBFA, swatch1=0xFF2A2160, swatch2=0xFF67E8F9, is_light=True,
+    ),
+    ThemeColors(
+        "Ocean Teal",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFEFFAF8, panel=0xFFDCF0EC, card_bg=0xFFFFFFFF, card_bg2=0xFFDDF3EF,
+        border=0x180F3C41, card_border=0x160F3C41, text=0xFF0F2E33, muted=0xFF577A7D, faint=0xFF81A4A4,
+        accent=0xFFB9F2E6, accent_strong=0xFF0D9488, accent_soft=0x66B9F2E6,
+        accent2=0xFFFFE7C2, accent2_strong=0xFFC07F2E, on_accent=0xFF07332E, on_accent2=0xFF2E1E0A,
+        glow1=0xB3FFE7C2, glow2=0x8C96F0E1, swatch1=0xFF123A40, swatch2=0xFF5EEAD4, is_light=True,
+    ),
+    ThemeColors(
+        "Coral Rose",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFFFF6F3, panel=0xFFF6E7E2, card_bg=0xFFFFFFFF, card_bg2=0xFFFFECE6,
+        border=0x185A2837, card_border=0x165A2837, text=0xFF3D1F28, muted=0xFF8A6570, faint=0xFFAE8C96,
+        accent=0xFFFFD3DD, accent_strong=0xFFD94F70, accent_soft=0x66FFD3DD,
+        accent2=0xFFFFE3C2, accent2_strong=0xFFCC7A2E, on_accent=0xFF401624, on_accent2=0xFF3A220C,
+        glow1=0xBFFFE3C2, glow2=0xA6FFCDA0, swatch1=0xFF3A2230, swatch2=0xFFFFB3C2, is_light=True,
+    ),
+    ThemeColors(
+        "OLED",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFF8FAFC, panel=0xFFE9EEF5, card_bg=0xFFFFFFFF, card_bg2=0xFFF1F5F9,
+        border=0x180F172A, card_border=0x160F172A, text=0xFF0F172A, muted=0xFF475569, faint=0xFF7B8AA0,
+        accent=0xFFBBF7D0, accent_strong=0xFF16A34A, accent_soft=0x66BBF7D0,
+        accent2=0xFFE2E8F0, accent2_strong=0xFF334155, on_accent=0xFF052E16, on_accent2=0xFF0F172A,
+        glow1=0x3094A3B8, glow2=0x3086EFAC, swatch1=0xFF0F172A, swatch2=0xFF16A34A, is_light=True,
+    ),
+    ThemeColors(
+        "Cyberpunk",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFFDF2F8, panel=0xFFF4E4EE, card_bg=0xFFFFFFFF, card_bg2=0xFFFCE7F3,
+        border=0x2286198F, card_border=0x1CDB2777, text=0xFF2B1038, muted=0xFF7A4E86, faint=0xFFA47DB0,
+        accent=0xFFFBCFE8, accent_strong=0xFFDB2777, accent_soft=0x66FBCFE8,
+        accent2=0xFFCFFAFE, accent2_strong=0xFF0891B2, on_accent=0xFF500724, on_accent2=0xFF083344,
+        glow1=0x70F9A8D4, glow2=0x6667E8F9, swatch1=0xFFFF2E97, swatch2=0xFF00F0FF, is_light=True,
+    ),
+    ThemeColors(
+        "Nord",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFECEFF4, panel=0xFFDEE4EE, card_bg=0xFFFFFFFF, card_bg2=0xFFE5E9F0,
+        border=0x182E3440, card_border=0x162E3440, text=0xFF2E3440, muted=0xFF5A657A, faint=0xFF818EA6,
+        accent=0xFFCFE6ED, accent_strong=0xFF4C7F94, accent_soft=0x66CFE6ED,
+        accent2=0xFFF4DFCE, accent2_strong=0xFFB86B53, on_accent=0xFF1C2D36, on_accent2=0xFF3B2219,
+        glow1=0x6688C0D0, glow2=0x4DEBCB8B, swatch1=0xFF2E3440, swatch2=0xFF88C0D0, is_light=True,
+    ),
+]
+
+THEMES: List[ThemeColors] = PALETTES_DARK
 
 STYLES = (
     ("pill",    "Pill"),
@@ -44,10 +179,11 @@ STYLES = (
 )
 
 
-def get_theme(idx: int) -> ThemeColors:
-    if idx < 0 or idx >= len(THEMES):
+def get_theme(idx: int, light: bool = False) -> ThemeColors:
+    arr = PALETTES_LIGHT if light else PALETTES_DARK
+    if idx < 0 or idx >= len(arr):
         idx = 0
-    return THEMES[idx]
+    return arr[idx]
 
 
 @dataclass
@@ -93,6 +229,7 @@ VERTICAL_POSITIONS = (
 @dataclass
 class AppConfig:
     theme_index: int = 0
+    light_mode: bool = False
     position: str = "top_center"
     style: str = "pill"             # "pill" | "notch" | "glass" | "neon" | "minimal"
     orientation: str = "horizontal" # "horizontal" | "vertical"
@@ -224,7 +361,9 @@ def load_config() -> AppConfig:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-            cfg.theme_index = int(raw.get("theme_index", 0))
+            t_i = int(raw.get("theme_index", 0))
+            cfg.theme_index = t_i if 0 <= t_i < len(THEMES) else 0
+            cfg.light_mode = bool(raw.get("light_mode", False))
             ori = str(raw.get("orientation", "horizontal"))
             cfg.orientation = ori if ori in ("horizontal", "vertical") else "horizontal"
             sty = str(raw.get("style", "notch" if raw.get("dock_to_top", False) else "pill"))
@@ -277,6 +416,7 @@ def save_config(cfg: AppConfig) -> None:
     path = os.path.join(get_data_dir(), "config.json")
     data = {
         "theme_index": cfg.theme_index,
+        "light_mode": cfg.light_mode,
         "position": cfg.position,
         "style": cfg.style,
         "orientation": cfg.orientation,

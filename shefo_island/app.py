@@ -465,7 +465,7 @@ class IslandApp:
         is_min = (self.cfg.style == "minimal")
         if self.expanded or self.pinned:
             self.mode = "expanded"
-            self.sp_w.target, self.sp_h.target, self.sp_r.target = 584.0, 256.0, (16.0 if is_min else 28.0)
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 640.0, 288.0, (18.0 if is_min else 30.0)
             self.sp_morph.target = 1.0
         elif self.vscode_active and self.cfg.vscode_mode == "thin" and not has_toast:
             self.mode = "thin"
@@ -642,7 +642,7 @@ class IslandApp:
             if abs(vol - self._prev_vol) >= 0.8 or muted != self._prev_muted:
                 if self.cfg.hud_toasts:
                     pct = 0 if muted else round(vol)
-                    ac = 0xFFFF453A if muted else get_theme(self.cfg.theme_index).accent
+                    ac = 0xFFFF453A if muted else get_theme(self.cfg.theme_index, self.cfg.light_mode).accent_strong
                     self._show_toast("volume", "Muted" if muted else "Volume", f"{pct}%", pct / 100.0, ac, 1.8)
                 elif self.expanded and self.tab == 0:
                     self._render_now()
@@ -960,6 +960,12 @@ class IslandApp:
                     self.tel.media_like_spotify_async(self.media.app_name, self.media.title, on_result=on_done)
         elif hid == "settings":
             self.tab = 4 if self.tab == 5 else 5
+        elif hid == "toggle_light":
+            self.cfg.light_mode = not self.cfg.light_mode
+            save_config(self.cfg)
+        elif hid == "light_mode":
+            self.cfg.light_mode = (idx == 1)
+            save_config(self.cfg)
         elif hid == "media_prev":
             self.tel.media_prev()
         elif hid == "media_toggle":
@@ -993,7 +999,7 @@ class IslandApp:
             shell32.ShellExecuteW(None, "open", self.cfg.shelf_items[idx].full_path, None, None, 1)
         elif hid == "shelf_copy" and 0 <= idx < len(self.cfg.shelf_items):
             if self._copy_image_to_clipboard(self.cfg.shelf_items[idx].full_path):
-                self._show_toast("clip", "Image copied", "Ready to paste", -1.0, get_theme(self.cfg.theme_index).accent, 1.6)
+                self._show_toast("clip", "Image copied", "Ready to paste", -1.0, get_theme(self.cfg.theme_index, self.cfg.light_mode).accent_strong, 1.6)
         elif hid == "shelf_remove" and 0 <= idx < len(self.cfg.shelf_items):
             rem = self.cfg.shelf_items.pop(idx)
             self._cleanup_shelf_image_if_managed(rem.full_path)
@@ -1070,7 +1076,7 @@ class IslandApp:
             self.cfg.weather_city = ""
             save_config(self.cfg)
             self.tel.refresh_weather_async("", on_ready=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0))
-            self._show_toast("clip", "Weather Location", "Auto (IP)", -1.0, get_theme(self.cfg.theme_index).accent, 2.0)
+            self._show_toast("clip", "Weather Location", "Auto (IP)", -1.0, get_theme(self.cfg.theme_index, self.cfg.light_mode).accent_strong, 2.0)
         elif hid == "toggle":
             if idx == 0:
                 self.cfg.launch_at_startup = not self.cfg.launch_at_startup
@@ -1305,7 +1311,7 @@ class IslandApp:
             user32.CloseClipboard()
 
         if added_img:
-            self._show_toast("shelf", "Image saved to Shelf", "Open Shelf to view", -1.0, get_theme(self.cfg.theme_index).accent, 2.2)
+            self._show_toast("shelf", "Image saved to Shelf", "Open Shelf to view", -1.0, get_theme(self.cfg.theme_index, self.cfg.light_mode).accent_strong, 2.2)
             if self.expanded and self.tab == 2:
                 self._render_now()
         elif clip_changed and self.expanded and self.tab == 4:
@@ -1419,7 +1425,7 @@ class IslandApp:
                     on_ready=lambda: user32.PostMessageW(self.hwnd, WM_APP_WEATHER, 0, 0),
                 )
                 lbl = self.cfg.weather_city or "Auto (IP)"
-                self._show_toast("clip", "Location Updated", lbl, -1.0, get_theme(self.cfg.theme_index).accent, 2.2)
+                self._show_toast("clip", "Location Updated", lbl, -1.0, get_theme(self.cfg.theme_index, self.cfg.light_mode).accent_strong, 2.2)
         except Exception:
             pass
         finally:
