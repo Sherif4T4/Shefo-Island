@@ -505,14 +505,18 @@ class IslandApp:
             self.mode = "expanded"
             self.sp_w.target = float(self.cfg.expanded_w)
             self.sp_h.target = float(self.cfg.expanded_h)
-            self.sp_r.target = 18.0 if is_min else 30.0
+            self.sp_r.target = 18.0 if is_min else (32.0 if self.cfg.style == "dot" else 30.0)
             self.sp_morph.target = 1.0
-        elif self.vscode_active and self.cfg.vscode_mode == "thin" and not has_toast:
+        elif (self.cfg.style == "thin_line" or (self.vscode_active and self.cfg.vscode_mode == "thin")) and not has_toast:
             self.mode = "thin"
             if is_vert:
-                self.sp_w.target, self.sp_h.target, self.sp_r.target = 6.0, 108.0, 3.0
+                self.sp_w.target, self.sp_h.target, self.sp_r.target = 6.0, 116.0, 3.0
             else:
-                self.sp_w.target, self.sp_h.target, self.sp_r.target = 116.0, 6.0, 3.0
+                self.sp_w.target, self.sp_h.target, self.sp_r.target = (132.0 if media_playing else 120.0), 6.0, 3.0
+            self.sp_morph.target = 0.0
+        elif self.cfg.style == "dot" and not has_toast:
+            self.mode = "dot"
+            self.sp_w.target, self.sp_h.target, self.sp_r.target = 36.0, 36.0, 18.0
             self.sp_morph.target = 0.0
         elif has_toast:
             self.mode = "toast"

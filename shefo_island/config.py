@@ -210,11 +210,14 @@ MAX_EXP_H = 440
 THEMES: List[ThemeColors] = PALETTES_DARK
 
 STYLES = (
-    ("pill",    "Pill"),
-    ("notch",   "Notch"),
-    ("glass",   "Glass"),
-    ("neon",    "Neon"),
-    ("minimal", "Minimal"),
+    ("pill",      "Pill"),
+    ("notch",     "Notch"),
+    ("thin_line", "Thin Line"),
+    ("dot",       "Dot"),
+    ("glass",     "Glass"),
+    ("aura",      "Aura"),
+    ("neon",      "Neon"),
+    ("minimal",   "Minimal"),
 )
 
 
@@ -270,7 +273,7 @@ class AppConfig:
     theme_index: int = 0
     light_mode: bool = False
     position: str = "top_center"
-    style: str = "pill"             # "pill" | "notch" | "glass" | "neon" | "minimal"
+    style: str = "pill"             # "pill" | "notch" | "thin_line" | "dot" | "glass" | "aura" | "neon" | "minimal"
     orientation: str = "horizontal" # "horizontal" | "vertical"
     weather_city: str = ""          # empty = Auto (IP geolocation)
     show_lyrics: bool = True        # Spotify / Media live synced lyrics plugin
