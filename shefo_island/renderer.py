@@ -117,6 +117,7 @@ gdiplus.GdipMeasureString.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.
 gdiplus.GdipSetClipRect.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int]
 gdiplus.GdipCreateBitmapFromHICON.argtypes = [wt.HICON, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipCreateBitmapFromHBITMAP.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipCreateBitmapFromScan0.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipCreateHBITMAPFromBitmap.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
 gdiplus.GdipLoadImageFromFile.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
@@ -138,6 +139,16 @@ shell32.SHGetFileInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(SHFILEIN
 shell32.SHGetFileInfoW.restype = ctypes.c_size_t
 shell32.ExtractIconExW.argtypes = [wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.HICON), ctypes.POINTER(wt.HICON), wt.UINT]
 shell32.ExtractIconExW.restype = wt.UINT
+user32.PrivateExtractIconsW.argtypes = [
+    wt.LPCWSTR, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.POINTER(wt.HICON), ctypes.POINTER(wt.UINT), wt.UINT, wt.UINT
+]
+user32.PrivateExtractIconsW.restype = wt.UINT
+user32.DrawIconEx.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, wt.HICON,
+    ctypes.c_int, ctypes.c_int, wt.UINT, ctypes.c_void_p, wt.UINT
+]
+user32.DrawIconEx.restype = wt.BOOL
 user32.DestroyIcon.argtypes = [wt.HICON]
 
 gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
@@ -241,6 +252,8 @@ class RenderState:
 
     hover_id: str = ""
     hover_index: int = -1
+    resize_mode: bool = False
+    resizing_edge: str = ""
 
     cfg: Optional[AppConfig] = None
     sys: Optional[SystemTelemetry] = None
@@ -259,8 +272,8 @@ def _with_alpha(argb: int, alpha_mul: float) -> int:
 
 
 class UiRenderer:
-    CANVAS_W = 684.0
-    CANVAS_H = 336.0
+    CANVAS_W = 696.0
+    CANVAS_H = 338.0
 
     def __init__(self) -> None:
         self._token = ctypes.c_void_p()
@@ -270,6 +283,8 @@ class UiRenderer:
         self._surf_w = 0
         self._surf_h = 0
         self._dpi_scale = 1.0
+        self.canvas_w = self.CANVAS_W
+        self.canvas_h = self.CANVAS_H
 
         self._family = ctypes.c_void_p()
         self._fonts: Dict[str, ctypes.c_void_p] = {}
@@ -280,6 +295,7 @@ class UiRenderer:
         self._last_pill = (0.0, 0.0, 0.0, 0.0)
         self._last_vol_bar: Tuple[float, float] = (0.0, 0.0)
         self._icon_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
+        self._icon_bufs: Dict[str, object] = {}
         self._thumb_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
         self._marquee: Dict[str, Tuple[str, float]] = {}
         self._art_img = ctypes.c_void_p()
@@ -334,8 +350,27 @@ class UiRenderer:
         self._fmts["left_raw"] = sf_raw
 
         gdiplus.GdipCreateSolidFill(0xFFFFFFFF, ctypes.byref(self._solid_brush))
-        return self._create_surface(int(math.ceil(self.CANVAS_W * self._dpi_scale)),
-                                    int(math.ceil(self.CANVAS_H * self._dpi_scale)))
+        return self._create_surface(int(math.ceil(self.canvas_w * self._dpi_scale)),
+                                    int(math.ceil(self.canvas_h * self._dpi_scale)))
+
+    def ensure_canvas(self, exp_w: float, exp_h: float, shrink_ok: bool = False) -> bool:
+        req_w = max(self.CANVAS_W, math.ceil(exp_w) + 56.0)
+        req_h = max(self.CANVAS_H, math.ceil(exp_h) + 56.0)
+        grow = (req_w > self.canvas_w or req_h > self.canvas_h)
+        shrink = shrink_ok and (self.canvas_w - req_w > 72.0 or self.canvas_h - req_h > 72.0)
+        if not grow and not shrink:
+            return False
+        if grow:
+            new_w = max(self.canvas_w, math.ceil(req_w / 64.0) * 64.0)
+            new_h = max(self.canvas_h, math.ceil(req_h / 64.0) * 64.0)
+        else:
+            new_w, new_h = req_w, req_h
+        self.canvas_w = float(new_w)
+        self.canvas_h = float(new_h)
+        if self._token.value:
+            self._create_surface(int(math.ceil(self.canvas_w * self._dpi_scale)),
+                                 int(math.ceil(self.canvas_h * self._dpi_scale)))
+        return True
 
     def shutdown(self) -> None:
         self._release_surface()
@@ -343,6 +378,7 @@ class UiRenderer:
             if bmp and bmp.value:
                 gdiplus.GdipDisposeImage(bmp)
         self._icon_cache.clear()
+        self._icon_bufs.clear()
         for tb in self._thumb_cache.values():
             if tb and tb.value:
                 gdiplus.GdipDisposeImage(tb)
@@ -373,8 +409,8 @@ class UiRenderer:
         if abs(dpi_scale - self._dpi_scale) < 0.01:
             return
         self._dpi_scale = max(1.0, dpi_scale)
-        self._create_surface(int(math.ceil(self.CANVAS_W * self._dpi_scale)),
-                             int(math.ceil(self.CANVAS_H * self._dpi_scale)))
+        self._create_surface(int(math.ceil(self.canvas_w * self._dpi_scale)),
+                             int(math.ceil(self.canvas_h * self._dpi_scale)))
 
     def _create_surface(self, px_w: int, px_h: int) -> bool:
         self._release_surface()
@@ -1151,9 +1187,10 @@ class UiRenderer:
 
         # Left Brand Pill
         has_net_alert = bool(st.toast and st.toast.kind in ("wifi_off", "wifi_on"))
-        self._fill_rrect(g, x + pad, top_y, 114.0, hdr_h, 16.0,
+        brand_w = max(86.0, min(110.0, w * 0.16))
+        self._fill_rrect(g, x + pad, top_y, brand_w, hdr_h, 16.0,
                          _with_alpha(st.toast.accent, 0.22) if has_net_alert else th.card_bg)
-        self._stroke_rrect(g, x + pad, top_y, 114.0, hdr_h, 16.0,
+        self._stroke_rrect(g, x + pad, top_y, brand_w, hdr_h, 16.0,
                            _with_alpha(st.toast.accent, 0.55) if has_net_alert else th.border, 1.0)
         live_m = bool(st.media and st.media.has_media and st.media.is_playing)
         is_sp = bool(live_m and st.media and st.media.is_spotify)
@@ -1161,15 +1198,55 @@ class UiRenderer:
         self._fill_circle(g, x + pad + 13.0, cy, 6.2, _with_alpha(dot_col, 0.22))
         self._fill_circle(g, x + pad + 13.0, cy, 3.6, dot_col)
         chip_txt = st.toast.title if has_net_alert else ("Spotify" if is_sp else (st.media.app_name if live_m else "Shefo Island"))
-        self._text(g, chip_txt, x + pad + 24.0, top_y, 84.0, hdr_h, "smallb", th.text, "left")
+        self._text(g, chip_txt, x + pad + 24.0, top_y, brand_w - 30.0, hdr_h, "smallb", th.text, "left")
 
-        # Center Soft Modern Nav Pill with Vector Icons!
+        # Right Utility Cluster: Dark/Light toggle pill, Resize, Pin, Settings, Live Clock
+        clk_w = 38.0
+        clk_x = x + w - pad - clk_w
+        self._text(g, datetime.datetime.now().strftime("%H:%M"), clk_x, top_y, clk_w, hdr_h, "bold", th.text, "right")
+
+        gear_x = clk_x - 26.0
+        self._add_hit(gear_x, top_y + 3.0, 24.0, hdr_h - 6.0, "settings")
+        in_set = (st.tab == 5)
+        if in_set or st.hover_id == "settings":
+            self._fill_rrect(g, gear_x, top_y + 3.0, 24.0, hdr_h - 6.0, 11.0, th.accent if in_set else th.card_bg)
+        self._draw_gear_icon(g, gear_x + 12.0, cy, 5.2, th.on_accent if in_set else th.muted)
+
+        pin_x = gear_x - 26.0
+        self._add_hit(pin_x, top_y + 3.0, 24.0, hdr_h - 6.0, "pin")
+        if st.pinned or st.hover_id == "pin":
+            self._fill_rrect(g, pin_x, top_y + 3.0, 24.0, hdr_h - 6.0, 11.0, th.accent if st.pinned else th.card_bg)
+        self._draw_pin_icon(g, pin_x + 12.0, cy, 5.0, st.pinned, th.on_accent if st.pinned else th.muted)
+
+        rsz_x = pin_x - 26.0
+        self._add_hit(rsz_x, top_y + 3.0, 24.0, hdr_h - 6.0, "resize_mode")
+        if st.resize_mode or st.hover_id == "resize_mode":
+            self._fill_rrect(g, rsz_x, top_y + 3.0, 24.0, hdr_h - 6.0, 11.0, th.accent if st.resize_mode else th.card_bg)
+        self._draw_resize_icon(g, rsz_x + 12.0, cy, 5.0, th.on_accent if st.resize_mode else th.muted)
+
+        lm_x = rsz_x - 28.0
+        self._add_hit(lm_x, top_y + 3.0, 25.0, hdr_h - 6.0, "toggle_light")
+        is_lt = th.is_light
+        hov_lm = (st.hover_id == "toggle_light")
+        lm_bg = th.accent2 if (is_lt or hov_lm) else th.card_bg
+        self._fill_rrect(g, lm_x, top_y + 3.0, 25.0, hdr_h - 6.0, 12.5, lm_bg)
+        self._stroke_rrect(g, lm_x, top_y + 3.0, 25.0, hdr_h - 6.0, 12.5, th.border, 1.0)
+        if is_lt:
+            self._draw_sun_icon(g, lm_x + 12.5, cy, 5.4, th.on_accent2)
+        else:
+            self._draw_moon_icon(g, lm_x + 12.5, cy, 5.2, th.on_accent2 if hov_lm else th.muted, lm_bg)
+
+        # Center Soft Modern Nav Pill with Vector Icons (centered between Brand & Right Cluster!)
         tabs = ("Media", "Apps", "Shelf", "Timer", "System")
-        seg_w = 342.0
-        seg_x = x + pad + 122.0
+        nav_left = x + pad + brand_w + 8.0
+        nav_right = lm_x - 8.0
+        avail_nav = max(250.0, nav_right - nav_left)
+        seg_w = min(346.0, avail_nav)
+        seg_x = nav_left + (avail_nav - seg_w) * 0.5
         self._fill_rrect(g, seg_x, top_y, seg_w, hdr_h, 16.0, th.card_bg)
         self._stroke_rrect(g, seg_x, top_y, seg_w, hdr_h, 16.0, th.border, 1.0)
         tab_w = (seg_w - 8.0) / 5.0
+        compact_nav = (tab_w < 61.0)
         for i, name in enumerate(tabs):
             tx = seg_x + 4.0 + i * tab_w
             ty = top_y + 3.0
@@ -1183,40 +1260,12 @@ class UiRenderer:
             elif hov:
                 self._fill_rrect(g, tx, ty, tw, th_h, 13.0, th.panel)
             fg = th.on_accent if active else (th.text if hov else th.muted)
-            self._draw_tab_icon(g, i, tx + 13.0, cy, fg)
-            self._text(g, name, tx + 21.0, ty, tw - 23.0, th_h, "smallb", fg, "left")
+            icon_cx = tx + (11.0 if compact_nav else 13.0)
+            self._draw_tab_icon(g, i, icon_cx, cy, fg)
+            txt_x = tx + (18.5 if compact_nav else 21.0)
+            self._text(g, name, txt_x, ty, tw - (txt_x - tx) - 2.0, th_h, "tiny" if compact_nav else "smallb", fg, "left")
             if i == 2 and st.cfg and st.cfg.shelf_items:
                 self._fill_circle(g, tx + tw - 8.5, ty + 8.0, 2.1, th.on_accent if active else th.accent2_strong)
-
-        # Right Utility Cluster: Dark/Light toggle pill, Pin, Settings, Live Clock
-        clk_w = 42.0
-        clk_x = x + w - pad - clk_w
-        self._text(g, datetime.datetime.now().strftime("%H:%M"), clk_x, top_y, clk_w, hdr_h, "bold", th.text, "right")
-
-        gear_x = clk_x - 28.0
-        self._add_hit(gear_x, top_y + 3.0, 26.0, hdr_h - 6.0, "settings")
-        in_set = (st.tab == 5)
-        if in_set or st.hover_id == "settings":
-            self._fill_rrect(g, gear_x, top_y + 3.0, 26.0, hdr_h - 6.0, 11.0, th.accent if in_set else th.card_bg)
-        self._draw_gear_icon(g, gear_x + 13.0, cy, 5.4, th.on_accent if in_set else th.muted)
-
-        pin_x = gear_x - 27.0
-        self._add_hit(pin_x, top_y + 3.0, 25.0, hdr_h - 6.0, "pin")
-        if st.pinned or st.hover_id == "pin":
-            self._fill_rrect(g, pin_x, top_y + 3.0, 25.0, hdr_h - 6.0, 11.0, th.accent if st.pinned else th.card_bg)
-        self._draw_pin_icon(g, pin_x + 12.5, cy, 5.1, st.pinned, th.on_accent if st.pinned else th.muted)
-
-        lm_x = pin_x - 30.0
-        self._add_hit(lm_x, top_y + 3.0, 27.0, hdr_h - 6.0, "toggle_light")
-        is_lt = th.is_light
-        hov_lm = (st.hover_id == "toggle_light")
-        lm_bg = th.accent2 if (is_lt or hov_lm) else th.card_bg
-        self._fill_rrect(g, lm_x, top_y + 3.0, 27.0, hdr_h - 6.0, 13.0, lm_bg)
-        self._stroke_rrect(g, lm_x, top_y + 3.0, 27.0, hdr_h - 6.0, 13.0, th.border, 1.0)
-        if is_lt:
-            self._draw_sun_icon(g, lm_x + 13.5, cy, 5.6, th.on_accent2)
-        else:
-            self._draw_moon_icon(g, lm_x + 13.5, cy, 5.4, th.on_accent2 if hov_lm else th.muted, lm_bg)
 
         # Hairline divider
         div_y = top_y + hdr_h + 10.0
@@ -1245,8 +1294,8 @@ class UiRenderer:
         media_accent = 0xFF1DB954 if is_sp else th.accent_strong
         cy = y + h * 0.5
 
-        # Left large Soft Modern artwork tile (134x134)
-        art_sz = 134.0
+        # Left large Soft Modern artwork tile (responsive)
+        art_sz = max(116.0, min(176.0, h - 72.0))
         ax, ay = x + 2.0, cy - art_sz * 0.5
         self._fill_rrect(g, ax - 3.0, ay + 6.0, art_sz + 6.0, art_sz + 2.0, 24.0, 0x14302418 if th.is_light else 0x38000000)
         if not (has and self._draw_rounded_art(g, st.media, ax, ay, art_sz, 22.0, media_accent)):
@@ -1273,6 +1322,8 @@ class UiRenderer:
         rx = ax + art_sz + 22.0
         rw = (x + w) - rx
 
+        ctl_y = max(y + 158.0, y + h - 34.0)
+        prog_y = ctl_y - 51.0
         if has and st.media:
             eyebrow = "NOW PLAYING \u00b7 SPOTIFY" if is_sp else f"NOW PLAYING \u00b7 {st.media.app_name.upper()}"
             self._text(g, eyebrow, rx, y + 2.0, rw - 114.0, 14.0, "tiny", 0xFF1DB954 if is_sp else th.faint, "left")
@@ -1304,7 +1355,7 @@ class UiRenderer:
             # Soft Modern Lyric Card with left gradient accent bar (accent2 -> accent)
             if st.cfg and st.cfg.show_lyrics:
                 ly_box_y = y + 63.0
-                ly_h = 48.0
+                ly_h = max(48.0, prog_y - ly_box_y - 12.0)
                 self._fill_rrect(g, rx, ly_box_y, rw, ly_h, 15.0, th.card_bg)
                 self._stroke_rrect(g, rx, ly_box_y, rw, ly_h, 15.0, th.card_border, 1.0)
                 cp_bar = self._make_rrect_path(rx + 0.5, ly_box_y + 2.0, 4.5, ly_h - 4.0, 2.2)
@@ -1321,7 +1372,8 @@ class UiRenderer:
                     badge = (f"{lyr.sync_offset:+.1f}s".replace(".0s", "s")) if has_off else ("SYNC" if lyr.synced else "AUTO")
                     grp_w, grp_h = 76.0, 17.0
                     gx = rx + rw - grp_w - 8.0
-                    gy = ly_box_y + 6.0
+                    ly_inner_top = ly_box_y + max(0.0, (ly_h - 48.0) * 0.5)
+                    gy = ly_inner_top + 6.0
                     self._fill_rrect(g, gx, gy, grp_w, grp_h, 8.0, th.panel)
                     if has_off:
                         self._stroke_rrect(g, gx, gy, grp_w, grp_h, 8.0, _with_alpha(media_accent, 0.55), 0.9)
@@ -1339,11 +1391,11 @@ class UiRenderer:
                                media_accent if has_off else th.muted, "center")
                     self._text(g, "\u203a", gx + 59.0, gy - 0.5, 17.0, grp_h, "smallb",
                                th.text if st.hover_id == "lyrics_fwd" else th.muted, "center")
-                    self._draw_lyric_text(g, "exp_cur", lyr.current_line, rx + 15.0, ly_box_y + 4.0, rw - 106.0, 22.0,
+                    self._draw_lyric_text(g, "exp_cur", lyr.current_line, rx + 15.0, ly_inner_top + 4.0, rw - 106.0, 22.0,
                                           th.text, st.anim_time, st.media.is_playing, "lyric", "lyric_sm", allow_marquee=True)
                     nxt = lyr.next_line or lyr.prev_line
                     if nxt:
-                        self._draw_lyric_text(g, "exp_nxt", nxt, rx + 15.0, ly_box_y + 25.0, rw - 26.0, 17.0,
+                        self._draw_lyric_text(g, "exp_nxt", nxt, rx + 15.0, ly_inner_top + 25.0, rw - 26.0, 17.0,
                                               th.muted, st.anim_time, st.media.is_playing, "small", "small_sm", allow_marquee=False)
                 elif lyr.loading:
                     self._text(g, "\u266a  Finding lyrics\u2026", rx + 15.0, ly_box_y, rw - 24.0, ly_h, "bold", th.muted, "left")
@@ -1351,7 +1403,6 @@ class UiRenderer:
                     self._text(g, "\u266a  No lyrics available", rx + 15.0, ly_box_y, rw - 24.0, ly_h, "bold", th.faint, "left")
 
             # Full-width Soft Modern Seek / Progress Bar + MM:SS below
-            prog_y = y + 123.0
             dur = st.media.duration_sec
             pos = max(0.0, min(dur, st.media.position_sec)) if dur > 1.0 else max(0.0, st.media.position_sec)
             self._fill_rrect(g, rx, prog_y, rw, 5.0, 2.5, th.panel)
@@ -1368,7 +1419,6 @@ class UiRenderer:
             self._text(g, "Play Spotify, YouTube, or VLC \u2014 controls, equalizer & lyrics work live.", rx, y + 60.0, rw, 18.0, "sub", th.muted, "left")
 
         # Transport Controls + Scrollable Volume Slider
-        ctl_y = y + 174.0
 
         def circle_btn(cx: float, rad: float, hid: str, primary: bool):
             self._add_hit(cx - rad, ctl_y - rad, rad * 2.0, rad * 2.0, hid)
@@ -1432,6 +1482,74 @@ class UiRenderer:
         self._add_hit(x + w - 38.0, ctl_y - 12.0, 38.0, 24.0, "media_vol_pct")
         self._text(g, f"{round(pct)}%", x + w - 36.0, ctl_y - 10.0, 36.0, 20.0, "smallb", th.muted, "right")
 
+    def _hicon_to_pargb_bitmap(self, hicon: wt.HICON, size: int = 48):
+        """Reconstruct exact premultiplied alpha from any Windows HICON via dual black/white DrawIconEx."""
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = size
+        bmi.bmiHeader.biHeight = -size
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0
+
+        sdc = user32.GetDC(None)
+        dc0 = ctypes.c_void_p(gdi32.CreateCompatibleDC(sdc))
+        dc1 = ctypes.c_void_p(gdi32.CreateCompatibleDC(sdc))
+        user32.ReleaseDC(None, sdc)
+        bits0 = ctypes.c_void_p()
+        bits1 = ctypes.c_void_p()
+        hbmp0 = ctypes.c_void_p(gdi32.CreateDIBSection(dc0, ctypes.byref(bmi), 0, ctypes.byref(bits0), None, 0))
+        hbmp1 = ctypes.c_void_p(gdi32.CreateDIBSection(dc1, ctypes.byref(bmi), 0, ctypes.byref(bits1), None, 0))
+        if not (dc0.value and dc1.value and hbmp0.value and hbmp1.value and bits0.value and bits1.value):
+            for hbm in (hbmp0, hbmp1):
+                if hbm.value:
+                    gdi32.DeleteObject(hbm)
+            for dc in (dc0, dc1):
+                if dc.value:
+                    gdi32.DeleteDC(dc)
+            return None, None
+
+        old0 = ctypes.c_void_p(gdi32.SelectObject(dc0, hbmp0))
+        old1 = ctypes.c_void_p(gdi32.SelectObject(dc1, hbmp1))
+        nbytes = size * size * 4
+        ctypes.memset(bits0.value, 0x00, nbytes)
+        ctypes.memset(bits1.value, 0xFF, nbytes)
+        user32.DrawIconEx(dc0, 0, 0, hicon, size, size, 0, None, 3)  # DI_NORMAL
+        user32.DrawIconEx(dc1, 0, 0, hicon, size, size, 0, None, 3)  # DI_NORMAL
+
+        raw0 = ctypes.string_at(bits0.value, nbytes)
+        raw1 = ctypes.string_at(bits1.value, nbytes)
+        out = (ctypes.c_ubyte * nbytes)()
+        for i in range(0, nbytes, 4):
+            b0, g0, r0 = raw0[i], raw0[i + 1], raw0[i + 2]
+            b1, g1, r1 = raw1[i], raw1[i + 1], raw1[i + 2]
+            diff = ((r1 - r0) + (g1 - g0) + (b1 - b0)) // 3
+            if diff < 0:
+                diff = 0
+            elif diff > 255:
+                diff = 255
+            a = 255 - diff
+            if a == 0:
+                out[i] = out[i + 1] = out[i + 2] = out[i + 3] = 0
+            else:
+                out[i] = b0 if b0 < a else a
+                out[i + 1] = g0 if g0 < a else a
+                out[i + 2] = r0 if r0 < a else a
+                out[i + 3] = a
+
+        gdi32.SelectObject(dc0, old0)
+        gdi32.SelectObject(dc1, old1)
+        gdi32.DeleteObject(hbmp0)
+        gdi32.DeleteObject(hbmp1)
+        gdi32.DeleteDC(dc0)
+        gdi32.DeleteDC(dc1)
+
+        bmp = ctypes.c_void_p()
+        # PixelFormat32bppPARGB = 0x000E200B
+        if gdiplus.GdipCreateBitmapFromScan0(size, size, size * 4, 0x000E200B, out, ctypes.byref(bmp)) == 0 and bmp.value:
+            return bmp, out
+        return None, None
+
     def _get_app_icon_bitmap(self, app_path: str) -> Optional[ctypes.c_void_p]:
         if app_path in self._icon_cache:
             return self._icon_cache[app_path]
@@ -1440,12 +1558,11 @@ class UiRenderer:
         try:
             lo = app_path.lower()
             if lo.startswith("ms-settings"):
-                # Official Windows Settings icon from SystemSettings.exe or shell32.dll
                 sys_set = os.path.expandvars(r"%SystemRoot%\ImmersiveControlPanel\SystemSettings.exe")
                 if os.path.exists(sys_set):
-                    shell32.ExtractIconExW(sys_set, 0, ctypes.byref(hicon), None, 1)
+                    user32.PrivateExtractIconsW(sys_set, 0, 48, 48, ctypes.byref(hicon), None, 1, 0)
                 if not hicon.value:
-                    shell32.ExtractIconExW(r"C:\Windows\System32\shell32.dll", 316, ctypes.byref(hicon), None, 1)
+                    user32.PrivateExtractIconsW(r"C:\Windows\System32\shell32.dll", 316, 48, 48, ctypes.byref(hicon), None, 1, 0)
             else:
                 resolved = os.path.expandvars(app_path)
                 if not os.path.exists(resolved):
@@ -1457,20 +1574,21 @@ class UiRenderer:
                     elif os.path.exists(os.path.join(r"C:\Windows\System32", resolved)):
                         resolved = os.path.join(r"C:\Windows\System32", resolved)
                 if os.path.exists(resolved):
-                    sfi = SHFILEINFOW()
-                    # SHGFI_ICON (0x100) | SHGFI_LARGEICON (0x0)
-                    if shell32.SHGetFileInfoW(resolved, 0, ctypes.byref(sfi), ctypes.sizeof(sfi), 0x100) and sfi.hIcon:
-                        hicon = wt.HICON(sfi.hIcon)
+                    user32.PrivateExtractIconsW(resolved, 0, 48, 48, ctypes.byref(hicon), None, 1, 0)
+                    if not hicon.value:
+                        sfi = SHFILEINFOW()
+                        if shell32.SHGetFileInfoW(resolved, 0, ctypes.byref(sfi), ctypes.sizeof(sfi), 0x100) and sfi.hIcon:
+                            hicon = wt.HICON(sfi.hIcon)
                     if not hicon.value:
                         shell32.ExtractIconExW(resolved, 0, ctypes.byref(hicon), None, 1)
 
             if hicon.value:
-                bmp = ctypes.c_void_p()
-                if gdiplus.GdipCreateBitmapFromHICON(hicon, ctypes.byref(bmp)) == 0 and bmp.value:
-                    self._icon_cache[app_path] = bmp
-                    user32.DestroyIcon(hicon)
-                    return bmp
+                bmp, buf = self._hicon_to_pargb_bitmap(hicon, 48)
                 user32.DestroyIcon(hicon)
+                if bmp and bmp.value:
+                    self._icon_cache[app_path] = bmp
+                    self._icon_bufs[app_path] = buf
+                    return bmp
         except Exception:
             if hicon.value:
                 user32.DestroyIcon(hicon)
@@ -1512,15 +1630,21 @@ class UiRenderer:
 
             tbg = tile_bgs[i % 3]
             tfg = tile_fgs[i % 3]
-            by = ty + th_h * 0.5 - 18.0 - (2.0 if hov else 0.0)
-            self._fill_rrect(g, tx + 11.0, by, 36.0, 36.0, 12.0, tbg)
+            box_sz = 38.0
+            ico_sz = 28.0 if th_h >= 84.0 else 26.0
+            by = ty + th_h * 0.5 - box_sz * 0.5 - (2.0 if hov else 0.0)
             icon_bmp = self._get_app_icon_bitmap(app.path)
             if icon_bmp and icon_bmp.value:
+                tint_bg = _with_alpha(tbg, 0.42 if th.is_light else 0.20)
+                self._fill_rrect(g, tx + 11.0, by, box_sz, box_sz, 12.0, tint_bg)
+                self._stroke_rrect(g, tx + 11.0, by, box_sz, box_sz, 12.0, th.border, 0.9)
+                pad_i = (box_sz - ico_sz) * 0.5
                 gdiplus.GdipSetInterpolationMode(g, 7)
-                gdiplus.GdipDrawImageRect(g, icon_bmp, tx + 16.0, by + 5.0, 26.0, 26.0)
+                gdiplus.GdipDrawImageRect(g, icon_bmp, tx + 11.0 + pad_i, by + pad_i, ico_sz, ico_sz)
             else:
-                self._text(g, app.name[:1].upper(), tx + 11.0, by, 36.0, 36.0, "bold", tfg, "center")
-            self._text(g, app.name, tx + 55.0, ty - (2.0 if hov else 0.0), tw - 63.0, th_h, "bold", th.text, "left")
+                self._fill_rrect(g, tx + 11.0, by, box_sz, box_sz, 12.0, tbg)
+                self._text(g, app.name[:1].upper(), tx + 11.0, by, box_sz, box_sz, "bold", tfg, "center")
+            self._text(g, app.name, tx + 57.0, ty - (2.0 if hov else 0.0), tw - 65.0, th_h, "bold", th.text, "left")
 
             if st.apps_edit:
                 self._add_hit(tx + tw - 22.0, ty + 5.0, 18.0, 18.0, "app_remove", i)
@@ -1606,7 +1730,8 @@ class UiRenderer:
         top = y + 32.0
         tw = (w - gap) * 0.5
         th_h = 48.0
-        for i, it in enumerate(items[:6]):
+        max_rows = max(3, int((h - 34.0) // 56.0))
+        for i, it in enumerate(items[:max_rows * 2]):
             r, c = divmod(i, cols)
             tx, ty = x + c * (tw + gap), top + r * (th_h + gap)
             is_img = (not it.is_dir) and (os.path.splitext(it.full_path)[1].lower() in _IMG_EXTS)
@@ -1657,7 +1782,7 @@ class UiRenderer:
         if not st.timer:
             return
         th = self._get_th(st)
-        cx, cy, rad = x + 102.0, y + h * 0.5, 70.0
+        cx, cy, rad = x + max(100.0, min(140.0, w * 0.18)), y + h * 0.5, max(58.0, min(92.0, h * 0.34))
         self._stroke_circle(g, cx, cy, rad, th.card_bg, 10.0)
         self._stroke_circle(g, cx, cy, rad, th.border, 1.0)
 
@@ -1677,11 +1802,15 @@ class UiRenderer:
             "Paused" if st.timer.remaining_sec > 0 else "Pick a time")
         self._text(g, lbl, cx - 54.0, cy + 14.0, 108.0, 18.0, "smallb", th.muted, "center")
 
-        rx = x + 216.0
-        self._text(g, "QUICK PRESETS", rx, y + 24.0, w - 220.0, 16.0, "tiny", th.faint, "left")
-        px, py = rx, y + 48.0
+        rx = cx + rad + 38.0
+        right_w = (x + w - 4.0) - rx
+        top_blk = cy - 64.0
+        self._text(g, "QUICK PRESETS", rx, top_blk, right_w, 16.0, "tiny", th.faint, "left")
+        px, py = rx, top_blk + 24.0
+        pgap = 9.0
+        unit_w = max(44.0, (right_w - pgap * 4.0) / 5.8)
         for i, pl in enumerate(("1m", "5m", "10m", "25m", "Focus 25/5")):
-            pw = 104.0 if i == 4 else 56.0
+            pw = (right_w - (px - rx)) if i == 4 else unit_w
             self._add_hit(px, py, pw, 40.0, "timer_preset", i)
             hov = (st.hover_id == "timer_preset" and st.hover_index == i)
             is_sel = ((i == 4 and st.timer.focus_mode) or
@@ -1691,9 +1820,9 @@ class UiRenderer:
             if not is_sel:
                 self._stroke_rrect(g, px, py, pw, 40.0, 14.0, th.border, 1.0)
             self._text(g, pl, px, py, pw, 40.0, "smallb", th.on_accent2 if is_sel else th.text, "center")
-            px += pw + 9.0
+            px += pw + pgap
 
-        ay = y + 114.0
+        ay = py + 62.0
         self._add_hit(rx, ay, 104.0, 44.0, "timer_reset")
         self._fill_rrect(g, rx, ay, 104.0, 44.0, 22.0, th.panel if st.hover_id == "timer_reset" else th.card_bg)
         self._stroke_rrect(g, rx, ay, 104.0, 44.0, 22.0, th.border, 1.0)
@@ -1730,12 +1859,12 @@ class UiRenderer:
             self._text(g, sig_str, c1x + c1w - 56.0, y + 12.0, 42.0, 22.0, "bold", th.text, "right")
 
             rx_col = th.accent_strong if th.is_light else th.accent
-            tx_col = th.accent2_strong if th.is_light else th.accent2
+            tx_col = th.accent2_strong if (th.is_light or th.name == "Dark") else th.accent2
             self._text(g, "\u2193 " + format_speed(net.rx_bps), c1x + 14.0, y + 38.0, c1w * 0.50, 18.0, "bold", rx_col, "left")
             self._text(g, "\u2191 " + format_speed(net.tx_bps), c1x + c1w * 0.45, y + 38.0, c1w * 0.55 - 14.0, 18.0, "bold", tx_col, "right")
 
-            # Live 28-sample Wi-Fi Sparkline
-            spx, spy, spw, sph = c1x + 14.0, y + 60.0, c1w - 28.0, 48.0
+            # Live 28-sample Wi-Fi Sparkline (responsive height)
+            spx, spy, spw, sph = c1x + 14.0, y + 60.0, c1w - 28.0, max(44.0, h - 160.0)
             hist = net.history
             n_pts = len(hist)
             max_v = max(24.0, max(hist) if hist else 24.0)
@@ -1769,8 +1898,9 @@ class UiRenderer:
                 gdiplus.GdipDeletePath(fp)
                 gdiplus.GdipDeletePath(lp)
 
-            # Speed test + Ping
-            spd_x, spd_y, spd_w, spd_h = c1x + 14.0, y + 114.0, c1w - 82.0, 18.0
+            # Speed test + Ping (anchored cleanly above Weather footer)
+            spd_row_y = y + h - 86.0
+            spd_x, spd_y, spd_w, spd_h = c1x + 14.0, spd_row_y, c1w - 82.0, 18.0
             self._add_hit(spd_x, spd_y, spd_w, spd_h, "speed_test")
             hov_sp = (st.hover_id == "speed_test")
             if net.speed_testing:
@@ -1787,12 +1917,12 @@ class UiRenderer:
             self._text(g, spd_lbl, spd_x, spd_y, spd_w, spd_h, "small", spd_col, "left")
 
             ping_txt = f"{net.ping_ms} ms" if (conn and net.ping_ms >= 0) else "-- ms"
-            self._text(g, ping_txt, c1x + c1w - 68.0, y + 114.0, 54.0, 18.0, "smallb",
+            self._text(g, ping_txt, c1x + c1w - 68.0, spd_row_y, 54.0, 18.0, "smallb",
                        th.accent2_strong if (conn and net.ping_ms >= 0) else th.faint, "right")
 
             ip_line = f"{net.ip_location} \u00b7 {net.public_ip}" if (net.ip_location and net.public_ip) else (
                 net.ip_location or net.public_ip or "Detecting IP location\u2026")
-            self._text(g, ip_line, c1x + 14.0, y + 135.0, c1w - 28.0, 16.0, "tiny", th.muted, "left")
+            self._text(g, ip_line, c1x + 14.0, spd_row_y + 21.0, c1w - 28.0, 16.0, "tiny", th.muted, "left")
 
             self._line(g, c1x + 14.0, y + h - 40.0, c1x + c1w - 14.0, y + h - 40.0, th.border, 1.0)
             if st.weather and st.weather.valid:
@@ -1812,14 +1942,15 @@ class UiRenderer:
                 fw = max(4.0, bw * max(0, min(100, pct)) / 100.0)
                 self._fill_rrect(g, c2x + 14.0, my + 22.0, fw, 7.0, 3.5, bar_col)
 
+            m_gap = max(44.0, (h - 54.0) / 3.0)
             draw_meter(y + 18.0, "CPU", f"{st.sys.cpu_pct}%", st.sys.cpu_pct, th.accent_strong)
-            draw_meter(y + 66.0, "Memory", f"{st.sys.ram_used_gb:.1f}/{st.sys.ram_total_gb:.0f} GB", st.sys.ram_pct, th.accent2_strong)
+            draw_meter(y + 18.0 + m_gap, "Memory", f"{st.sys.ram_used_gb:.1f}/{st.sys.ram_total_gb:.0f} GB", st.sys.ram_pct, th.accent2_strong)
             if st.sys.has_battery:
                 bstr = f"{st.sys.battery_pct}%{' \u26a1' if st.sys.battery_charging else ''}"
-                draw_meter(y + 114.0, "Battery", bstr, st.sys.battery_pct,
+                draw_meter(y + 18.0 + m_gap * 2.0, "Battery", bstr, st.sys.battery_pct,
                            0xFFFF453A if (not st.sys.battery_charging and st.sys.battery_pct <= 20) else th.accent_strong)
             else:
-                draw_meter(y + 114.0, "Power", "AC Plugged", 100, th.accent_strong)
+                draw_meter(y + 18.0 + m_gap * 2.0, "Power", "AC Plugged", 100, th.accent_strong)
 
             pv = st.sys.mic_in_use or st.sys.cam_in_use
             pv_col = th.accent_strong if st.sys.cam_in_use else (th.accent2_strong if st.sys.mic_in_use else th.faint)
@@ -1840,7 +1971,8 @@ class UiRenderer:
             cy_c = y + 38.0
             rx_c = c3x + 9.0
             rw_c = c3w - 18.0
-            for i, item in enumerate(st.clips[:5]):
+            max_clips = max(5, int((h - 48.0) // 31.0))
+            for i, item in enumerate(st.clips[:max_clips]):
                 self._add_hit(rx_c + rw_c - 18.0, cy_c + 2.0, 17.0, 22.0, "clip_delete", i)
                 self._add_hit(rx_c + rw_c - 36.0, cy_c + 2.0, 18.0, 22.0, "clip_pin", i)
                 self._add_hit(rx_c, cy_c, rw_c - 37.0, 26.0, "clip_item", i)
@@ -1866,16 +1998,18 @@ class UiRenderer:
         if not st.cfg:
             return
         th = self._get_th(st)
+        y = y + max(0.0, (h - 214.0) * 0.5)
         tx = x + 62.0
         rw = w - 62.0
 
-        # Row 1: 8 Soft Modern dual-circle palette buttons (2 rows x 4)
+        # Row 1: 10 Soft Modern dual-circle palette buttons (2 rows x 5)
         self._text(g, "COLORS", x, y, 58.0, 44.0, "tiny", th.faint, "left")
-        cols = 4
-        sw_w = (rw - (cols - 1) * 7.0) / cols
-        for i, t in enumerate(THEMES[:8]):
+        cols = 5
+        sw_w = (rw - (cols - 1) * 6.0) / cols
+        pal_font = "tiny" if sw_w < 96.0 else "smallb"
+        for i, t in enumerate(THEMES[:10]):
             tr, tc = divmod(i, cols)
-            sx = tx + tc * (sw_w + 7.0)
+            sx = tx + tc * (sw_w + 6.0)
             sy = y + tr * 24.0
             self._add_hit(sx, sy, sw_w, 20.0, "theme", i)
             sel = (st.cfg.theme_index == i)
@@ -1883,10 +2017,10 @@ class UiRenderer:
             self._fill_rrect(g, sx, sy, sw_w, 20.0, 10.0, th.card_bg2 if (sel or hov) else th.card_bg)
             self._stroke_rrect(g, sx, sy, sw_w, 20.0, 10.0, th.accent_strong if sel else th.border, 1.5 if sel else 0.9)
             # Overlapping dual-color Soft Modern swatch!
-            self._fill_circle(g, sx + 10.5, sy + 10.0, 5.2, t.swatch1)
-            self._fill_circle(g, sx + 16.5, sy + 10.0, 5.2, t.swatch2)
-            self._stroke_circle(g, sx + 16.5, sy + 10.0, 5.2, th.card_bg, 1.1)
-            self._text(g, t.name, sx + 26.0, sy, sw_w - 30.0, 20.0, "smallb", th.text if sel else th.muted, "left")
+            self._fill_circle(g, sx + 9.5, sy + 10.0, 4.8, t.swatch1)
+            self._fill_circle(g, sx + 15.0, sy + 10.0, 4.8, t.swatch2)
+            self._stroke_circle(g, sx + 15.0, sy + 10.0, 4.8, th.card_bg, 1.1)
+            self._text(g, t.name, sx + 23.0, sy, sw_w - 26.0, 20.0, pal_font, th.text if sel else th.muted, "left")
 
         # Row 2: 5 Island Styles (Pill / Notch / Glass / Neon / Minimal)
         py_sty = y + 51.0
@@ -2003,6 +2137,104 @@ class UiRenderer:
                 kx = (sw_x + 22.0) if val else (sw_x + 7.0)
                 self._fill_circle(g, kx, sw_cy, 4.9, 0xFFFFFFFF if (val or not th.is_light) else th.faint)
 
+    def _draw_resize_icon(self, g, cx: float, cy: float, r: float, color: int) -> None:
+        self._line(g, cx - r * 0.78, cy + r * 0.78, cx + r * 0.78, cy - r * 0.78, color, 1.3)
+        # Top-right arrow head
+        self._line(g, cx + r * 0.16, cy - r * 0.78, cx + r * 0.78, cy - r * 0.78, color, 1.3)
+        self._line(g, cx + r * 0.78, cy - r * 0.78, cx + r * 0.78, cy - r * 0.16, color, 1.3)
+        # Bottom-left arrow head
+        self._line(g, cx - r * 0.78, cy + r * 0.16, cx - r * 0.78, cy + r * 0.78, color, 1.3)
+        self._line(g, cx - r * 0.78, cy + r * 0.78, cx - r * 0.16, cy + r * 0.78, color, 1.3)
+
+    def _draw_resize_controls(self, g, st: RenderState, px: float, py: float, pw: float, ph: float, pr: float) -> None:
+        th = self._get_th(st)
+        flat = self._resolve_flat_edge(st)
+        accent_line = th.accent_strong if th.is_light else th.accent
+        self._draw_dashed_rrect(g, px - 1.5, py - 1.5, pw + 3.0, ph + 3.0, pr + 1.5, _with_alpha(accent_line, 0.85), 1.5)
+
+        def edge_col(hid: str, ek: str) -> int:
+            return th.accent2 if (st.resizing_edge == ek or st.hover_id == hid) else th.accent
+
+        def edge_fg(hid: str, ek: str) -> int:
+            return th.on_accent2 if (st.resizing_edge == ek or st.hover_id == hid) else th.on_accent
+
+        # Left vertical edge handle
+        mid_y = py + ph * 0.5
+        lx = max(6.0, px)
+        self._add_hit(lx - 9.0, mid_y - 36.0, 18.0, 72.0, "resize_left")
+        c_l, f_l = edge_col("resize_left", "left"), edge_fg("resize_left", "left")
+        self._fill_rrect(g, lx - 5.0, mid_y - 26.0, 10.0, 52.0, 5.0, c_l)
+        self._stroke_rrect(g, lx - 5.0, mid_y - 26.0, 10.0, 52.0, 5.0, th.bg_bottom, 1.0)
+        self._line(g, lx - 1.6, mid_y - 10.0, lx - 1.6, mid_y + 10.0, f_l, 1.2)
+        self._line(g, lx + 1.6, mid_y - 10.0, lx + 1.6, mid_y + 10.0, f_l, 1.2)
+
+        # Right vertical edge handle
+        rx = min(self.canvas_w - 6.0, px + pw)
+        self._add_hit(rx - 9.0, mid_y - 36.0, 18.0, 72.0, "resize_right")
+        c_r, f_r = edge_col("resize_right", "right"), edge_fg("resize_right", "right")
+        self._fill_rrect(g, rx - 5.0, mid_y - 26.0, 10.0, 52.0, 5.0, c_r)
+        self._stroke_rrect(g, rx - 5.0, mid_y - 26.0, 10.0, 52.0, 5.0, th.bg_bottom, 1.0)
+        self._line(g, rx - 1.6, mid_y - 10.0, rx - 1.6, mid_y + 10.0, f_r, 1.2)
+        self._line(g, rx + 1.6, mid_y - 10.0, rx + 1.6, mid_y + 10.0, f_r, 1.2)
+
+        # Top horizontal edge handle
+        mid_x = px + pw * 0.5
+        ty = max(5.5, py)
+        self._add_hit(mid_x - 38.0, ty - 9.0, 76.0, 18.0, "resize_top")
+        c_t, f_t = edge_col("resize_top", "top"), edge_fg("resize_top", "top")
+        self._fill_rrect(g, mid_x - 28.0, ty - 5.0, 56.0, 10.0, 5.0, c_t)
+        self._stroke_rrect(g, mid_x - 28.0, ty - 5.0, 56.0, 10.0, 5.0, th.bg_bottom, 1.0)
+        self._line(g, mid_x - 10.0, ty - 1.6, mid_x + 10.0, ty - 1.6, f_t, 1.2)
+        self._line(g, mid_x - 10.0, ty + 1.6, mid_x + 10.0, ty + 1.6, f_t, 1.2)
+
+        # Bottom horizontal edge handle
+        by = min(self.canvas_h - 5.5, py + ph)
+        self._add_hit(mid_x - 38.0, by - 9.0, 76.0, 18.0, "resize_bottom")
+        c_b, f_b = edge_col("resize_bottom", "bottom"), edge_fg("resize_bottom", "bottom")
+        self._fill_rrect(g, mid_x - 28.0, by - 5.0, 56.0, 10.0, 5.0, c_b)
+        self._stroke_rrect(g, mid_x - 28.0, by - 5.0, 56.0, 10.0, 5.0, th.bg_bottom, 1.0)
+        self._line(g, mid_x - 10.0, by - 1.6, mid_x + 10.0, by - 1.6, f_b, 1.2)
+        self._line(g, mid_x - 10.0, by + 1.6, mid_x + 10.0, by + 1.6, f_b, 1.2)
+
+        # Bottom-right corner grip
+        brx = min(self.canvas_w - 8.0, px + pw - 2.0)
+        bry = min(self.canvas_h - 8.0, py + ph - 2.0)
+        self._add_hit(brx - 10.0, bry - 10.0, 20.0, 20.0, "resize_br")
+        c_br, f_br = edge_col("resize_br", "br"), edge_fg("resize_br", "br")
+        self._fill_circle(g, brx, bry, 7.5, c_br)
+        self._stroke_circle(g, brx, bry, 7.5, th.bg_bottom, 1.0)
+        self._line(g, brx - 2.6, bry + 2.6, brx + 2.6, bry - 2.6, f_br, 1.25)
+        self._line(g, brx + 0.6, bry + 2.6, brx + 2.6, bry + 0.6, f_br, 1.25)
+
+        # Floating Size Badge + Reset + Done Pill
+        bar_w, bar_h = 166.0, 24.0
+        pos = st.position or "top_center"
+        if pos.startswith("bottom_") or flat == "bottom":
+            if py >= bar_h + 10.0:
+                bar_y = py - bar_h - 8.0
+            else:
+                bar_y = py + 52.0
+        elif (self.canvas_h - (py + ph)) >= bar_h + 10.0:
+            bar_y = py + ph + 8.0
+        else:
+            bar_y = py + ph - bar_h - 10.0
+        bar_x = mid_x - bar_w * 0.5
+        self._fill_rrect(g, bar_x, bar_y, bar_w, bar_h, 12.0, th.bg_bottom)
+        self._stroke_rrect(g, bar_x, bar_y, bar_w, bar_h, 12.0, accent_line, 1.1)
+        self._text(g, f"{round(pw)} \u00d7 {round(ph)}", bar_x + 10.0, bar_y, 68.0, bar_h, "tiny", th.text, "left")
+
+        rs_x = bar_x + 76.0
+        self._add_hit(rs_x, bar_y + 3.0, 42.0, bar_h - 6.0, "resize_reset")
+        self._fill_rrect(g, rs_x, bar_y + 3.0, 42.0, bar_h - 6.0, 9.0,
+                         th.card_bg2 if st.hover_id == "resize_reset" else th.card_bg)
+        self._text(g, "Reset", rs_x, bar_y + 3.0, 42.0, bar_h - 6.0, "tiny", th.text, "center")
+
+        dn_x = rs_x + 45.0
+        self._add_hit(dn_x, bar_y + 3.0, 40.0, bar_h - 6.0, "resize_mode")
+        self._fill_rrect(g, dn_x, bar_y + 3.0, 40.0, bar_h - 6.0, 9.0,
+                         _with_alpha(th.accent, 0.88) if st.hover_id == "resize_mode" else th.accent)
+        self._text(g, "Done", dn_x, bar_y + 3.0, 40.0, bar_h - 6.0, "tiny", th.on_accent, "center")
+
     # ---------- Master Render & Present ----------
     def render_and_present(self, hwnd: int, win_x: int, win_y: int, st: RenderState) -> bool:
         if not self._mem_dc.value or not self._dib.value:
@@ -2026,25 +2258,25 @@ class UiRenderer:
 
             if is_vert:
                 if pos.startswith("right_"):
-                    px = (self.CANVAS_W - pw) if flat_edge == "right" else (self.CANVAS_W - pw - 10.0)
+                    px = (self.canvas_w - pw) if flat_edge == "right" else (self.canvas_w - pw - 10.0)
                 else:
                     px = 0.0 if flat_edge == "left" else 10.0
                 if pos.endswith("_top"):
                     py = 14.0
                 elif pos.endswith("_bottom"):
-                    py = self.CANVAS_H - ph - 14.0
+                    py = self.canvas_h - ph - 14.0
                 else:
-                    py = (self.CANVAS_H - ph) * 0.5
+                    py = (self.canvas_h - ph) * 0.5
             else:
                 if pos.endswith("_left"):
-                    px = 18.0
+                    px = 28.0 if st.mode == "expanded" else 18.0
                 elif pos.endswith("_right"):
-                    px = self.CANVAS_W - pw - 18.0
+                    px = self.canvas_w - pw - (28.0 if st.mode == "expanded" else 18.0)
                 else:
-                    px = (self.CANVAS_W - pw) * 0.5
+                    px = (self.canvas_w - pw) * 0.5
 
                 if pos.startswith("bottom_"):
-                    py = (self.CANVAS_H - ph) if flat_edge == "bottom" else (self.CANVAS_H - ph - 12.0)
+                    py = (self.canvas_h - ph) if flat_edge == "bottom" else (self.canvas_h - ph - 16.0)
                 else:
                     py = 0.0 if flat_edge == "top" else st.pill_top
 
@@ -2080,6 +2312,8 @@ class UiRenderer:
                     self._draw_peek(g, st, px, py, pw, ph)
                 gdiplus.GdipResetClip(g)
                 gdiplus.GdipDeletePath(cp)
+                if st.mode == "expanded" and st.resize_mode and st.morph_t >= 0.85:
+                    self._draw_resize_controls(g, st, px, py, pw, ph, pr)
                 self._add_hit(px, py, pw, ph, "pill_body")
         finally:
             gdiplus.GdipDeleteGraphics(g)

@@ -99,6 +99,22 @@ PALETTES_DARK: List[ThemeColors] = [
         accent2=0xFFEBCB8B, accent2_strong=0xFFD08770, on_accent=0xFF19222C, on_accent2=0xFF2B2112,
         glow1=0x3088C0D0, glow2=0x2481A1C1, swatch1=0xFF2E3440, swatch2=0xFF88C0D0, is_light=False,
     ),
+    ThemeColors(
+        "Dark",
+        bg_top=0xFC0C0D10, bg_bottom=0xFF040406, panel=0xFF14151A, card_bg=0xFF181A20, card_bg2=0xFF21232B,
+        border=0x22FFFFFF, card_border=0x1FFFFFFF, text=0xFFF5F5F7, muted=0xFFA1A1AA, faint=0xFF71717A,
+        accent=0xFFE4E4E7, accent_strong=0xFFD4D4D8, accent_soft=0x24FFFFFF,
+        accent2=0xFF3A3C46, accent2_strong=0xFFA1A1AA, on_accent=0xFF09090B, on_accent2=0xFFF4F4F5,
+        glow1=0x0CFFFFFF, glow2=0x08A1A1AA, swatch1=0xFF050507, swatch2=0xFF52525B, is_light=False,
+    ),
+    ThemeColors(
+        "Obsidian",
+        bg_top=0xF50E131F, bg_bottom=0xFA080B12, panel=0xFF131926, card_bg=0xFF171E2E, card_bg2=0xFF1E273B,
+        border=0x1EC8DCFF, card_border=0x1EC8DCFF, text=0xFFF1F5F9, muted=0xFF94A3B8, faint=0xFF64748B,
+        accent=0xFF38BDF8, accent_strong=0xFF0EA5E9, accent_soft=0x2838BDF8,
+        accent2=0xFF818CF8, accent2_strong=0xFF6366F1, on_accent=0xFF061B29, on_accent2=0xFF0F1030,
+        glow1=0x3038BDF8, glow2=0x22818CF8, swatch1=0xFF0D111A, swatch2=0xFF38BDF8, is_light=False,
+    ),
 ]
 
 PALETTES_LIGHT: List[ThemeColors] = [
@@ -166,7 +182,30 @@ PALETTES_LIGHT: List[ThemeColors] = [
         accent2=0xFFF4DFCE, accent2_strong=0xFFB86B53, on_accent=0xFF1C2D36, on_accent2=0xFF3B2219,
         glow1=0x6688C0D0, glow2=0x4DEBCB8B, swatch1=0xFF2E3440, swatch2=0xFF88C0D0, is_light=True,
     ),
+    ThemeColors(
+        "Dark",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFF4F4F5, panel=0xFFE4E4E7, card_bg=0xFFFFFFFF, card_bg2=0xFFF4F4F5,
+        border=0x1A18181B, card_border=0x1818181B, text=0xFF09090B, muted=0xFF52525B, faint=0xFF71717A,
+        accent=0xFF18181B, accent_strong=0xFF27272A, accent_soft=0x2218181B,
+        accent2=0xFFE4E4E7, accent2_strong=0xFF3F3F46, on_accent=0xFFFAFAFA, on_accent2=0xFF18181B,
+        glow1=0x1618181B, glow2=0x1071717A, swatch1=0xFF050507, swatch2=0xFF52525B, is_light=True,
+    ),
+    ThemeColors(
+        "Obsidian",
+        bg_top=0xFFFFFFFF, bg_bottom=0xFFF1F5F9, panel=0xFFE2E8F0, card_bg=0xFFFFFFFF, card_bg2=0xFFE8F1FA,
+        border=0x180F172A, card_border=0x160F172A, text=0xFF0F172A, muted=0xFF475569, faint=0xFF64748B,
+        accent=0xFFBAE6FD, accent_strong=0xFF0284C7, accent_soft=0x66BAE6FD,
+        accent2=0xFFE0E7FF, accent2_strong=0xFF4F46E5, on_accent=0xFF082F49, on_accent2=0xFF1E1B4B,
+        glow1=0x6638BDF8, glow2=0x55818CF8, swatch1=0xFF0D111A, swatch2=0xFF38BDF8, is_light=True,
+    ),
 ]
+
+DEFAULT_EXP_W = 640
+DEFAULT_EXP_H = 288
+MIN_EXP_W = 580
+MAX_EXP_W = 900
+MIN_EXP_H = 256
+MAX_EXP_H = 440
 
 THEMES: List[ThemeColors] = PALETTES_DARK
 
@@ -248,6 +287,8 @@ class AppConfig:
     dock_to_top: bool = False
     offset_x: int = 0
     offset_y: int = 0
+    expanded_w: int = DEFAULT_EXP_W
+    expanded_h: int = DEFAULT_EXP_H
     spotify_client_id: str = ""
     spotify_access_token: str = ""
     spotify_refresh_token: str = ""
@@ -387,6 +428,10 @@ def load_config() -> AppConfig:
             cfg.dock_to_top = (cfg.style == "notch")
             cfg.offset_x = int(raw.get("offset_x", 0))
             cfg.offset_y = int(raw.get("offset_y", 0))
+            ew = int(raw.get("expanded_w", DEFAULT_EXP_W))
+            eh = int(raw.get("expanded_h", DEFAULT_EXP_H))
+            cfg.expanded_w = max(MIN_EXP_W, min(MAX_EXP_W, ew))
+            cfg.expanded_h = max(MIN_EXP_H, min(MAX_EXP_H, eh))
             cfg.spotify_client_id = str(raw.get("spotify_client_id", "")).strip()
             cfg.spotify_access_token = str(raw.get("spotify_access_token", ""))
             cfg.spotify_refresh_token = str(raw.get("spotify_refresh_token", ""))
@@ -434,6 +479,8 @@ def save_config(cfg: AppConfig) -> None:
         "dock_to_top": cfg.dock_to_top,
         "offset_x": cfg.offset_x,
         "offset_y": cfg.offset_y,
+        "expanded_w": cfg.expanded_w,
+        "expanded_h": cfg.expanded_h,
         "spotify_client_id": cfg.spotify_client_id,
         "spotify_access_token": cfg.spotify_access_token,
         "spotify_refresh_token": cfg.spotify_refresh_token,
