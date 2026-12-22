@@ -73,7 +73,13 @@ gdiplus.GdipGraphicsClear.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
 gdiplus.GdipSetSmoothingMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetTextRenderingHint.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetPixelOffsetMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+class ColorMatrix(ctypes.Structure):
+    _fields_ = [("m", (ctypes.c_float * 5) * 5)]
+
+
 gdiplus.GdipScaleWorldTransform.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int]
+gdiplus.GdipTranslateWorldTransform.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int]
+gdiplus.GdipSetTextContrast.argtypes = [ctypes.c_void_p, ctypes.c_uint]
 gdiplus.GdipSetClipPath.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipResetClip.argtypes = [ctypes.c_void_p]
 
@@ -107,6 +113,8 @@ gdiplus.GdipDeleteFontFamily.argtypes = [ctypes.c_void_p]
 gdiplus.GdipCreateFont.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipDeleteFont.argtypes = [ctypes.c_void_p]
 gdiplus.GdipCreateStringFormat.argtypes = [ctypes.c_int, ctypes.c_uint16, ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipStringFormatGetGenericTypographic.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipCloneStringFormat.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipDeleteStringFormat.argtypes = [ctypes.c_void_p]
 gdiplus.GdipSetStringFormatAlign.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSetStringFormatLineAlign.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -121,7 +129,18 @@ gdiplus.GdipCreateBitmapFromScan0.argtypes = [ctypes.c_int, ctypes.c_int, ctypes
 gdiplus.GdipCreateHBITMAPFromBitmap.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
 gdiplus.GdipLoadImageFromFile.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
 gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+gdiplus.GdipGetImageWidth.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+gdiplus.GdipGetImageHeight.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+gdiplus.GdipCreateImageAttributes.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+gdiplus.GdipDisposeImageAttributes.argtypes = [ctypes.c_void_p]
+gdiplus.GdipSetImageAttributesColorMatrix.argtypes = [ctypes.c_void_p, ctypes.c_int, wt.BOOL, ctypes.POINTER(ColorMatrix), ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipDrawImageRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+gdiplus.GdipDrawImageRectRect.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+    ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+]
 gdiplus.GdipSetInterpolationMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
 gdiplus.GdipSaveGraphics.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
 gdiplus.GdipRestoreGraphics.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
@@ -255,6 +274,20 @@ class RenderState:
     resize_mode: bool = False
     resizing_edge: str = ""
 
+    # Smooth micro-animation channels (negative sentinel => snap to state)
+    tab_anim_pos: float = -1.0
+    tab_enter: float = 1.0
+    tab_dir: int = 0
+    slide_enter: float = 1.0
+    resize_anim: float = -1.0
+    heart_scale: float = 1.0
+    heart_ripple: float = 0.0
+    play_scale: float = 1.0
+    light_anim: float = -1.0
+    ori_anim: float = -1.0
+    toggle_anims: Tuple[float, ...] = ()
+    app_lifts: Tuple[float, ...] = ()
+
     cfg: Optional[AppConfig] = None
     sys: Optional[SystemTelemetry] = None
     media: Optional[MediaState] = None
@@ -269,6 +302,28 @@ class RenderState:
 def _with_alpha(argb: int, alpha_mul: float) -> int:
     a = int(((argb >> 24) & 0xFF) * max(0.0, min(1.0, alpha_mul)))
     return (a << 24) | (argb & 0x00FFFFFF)
+
+
+def _smoothstep(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _ease_out_cubic(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    inv = 1.0 - t
+    return 1.0 - inv * inv * inv
+
+
+def _lerp_argb(c1: int, c2: int, t: float) -> int:
+    t = max(0.0, min(1.0, t))
+    a1, r1, g1, b1 = (c1 >> 24) & 0xFF, (c1 >> 16) & 0xFF, (c1 >> 8) & 0xFF, c1 & 0xFF
+    a2, r2, g2, b2 = (c2 >> 24) & 0xFF, (c2 >> 16) & 0xFF, (c2 >> 8) & 0xFF, c2 & 0xFF
+    a = round(a1 + (a2 - a1) * t)
+    r = round(r1 + (r2 - r1) * t)
+    g = round(g1 + (g2 - g1) * t)
+    b = round(b1 + (b2 - b1) * t)
+    return (a << 24) | (r << 16) | (g << 8) | b
 
 
 class UiRenderer:
@@ -286,10 +341,12 @@ class UiRenderer:
         self.canvas_w = self.CANVAS_W
         self.canvas_h = self.CANVAS_H
 
-        self._family = ctypes.c_void_p()
+        self._families: Dict[str, ctypes.c_void_p] = {}
         self._fonts: Dict[str, ctypes.c_void_p] = {}
         self._fmts: Dict[str, ctypes.c_void_p] = {}
         self._solid_brush = ctypes.c_void_p()
+        self._img_attr = ctypes.c_void_p()
+        self._alpha_mul: float = 1.0
 
         self._hits: List[HitRegion] = []
         self._last_pill = (0.0, 0.0, 0.0, 0.0)
@@ -298,6 +355,8 @@ class UiRenderer:
         self._icon_bufs: Dict[str, object] = {}
         self._thumb_cache: Dict[str, Optional[ctypes.c_void_p]] = {}
         self._marquee: Dict[str, Tuple[str, float]] = {}
+        self._lyric_enter: Dict[str, Tuple[str, float]] = {}
+        self._eq_levels: List[float] = [0.25] * 6
         self._art_img = ctypes.c_void_p()
         self._art_ver = -1
 
@@ -307,34 +366,50 @@ class UiRenderer:
         if gdiplus.GdiplusStartup(ctypes.byref(self._token), ctypes.byref(si), None) != 0:
             return False
 
-        # Font family: Segoe UI Variable Text -> fallback Segoe UI
-        if gdiplus.GdipCreateFontFamilyFromName("Segoe UI Variable Text", None, ctypes.byref(self._family)) != 0 or not self._family.value:
-            gdiplus.GdipCreateFontFamilyFromName("Segoe UI", None, ctypes.byref(self._family))
+        def load_fam(candidates: Tuple[str, ...]) -> Tuple[ctypes.c_void_p, str]:
+            for cname in candidates:
+                fam = ctypes.c_void_p()
+                if gdiplus.GdipCreateFontFamilyFromName(cname, None, ctypes.byref(fam)) == 0 and fam.value:
+                    return fam, cname
+            return ctypes.c_void_p(), ""
 
-        # UnitPixel = 2; styles: 0=Regular, 1=Bold
+        fam_disp, _ = load_fam(("Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI"))
+        fam_semi, semi_name = load_fam(("Segoe UI Semibold", "Segoe UI Variable Text", "Segoe UI"))
+        fam_text, _ = load_fam(("Segoe UI Variable Text", "Segoe UI"))
+        fam_small, _ = load_fam(("Segoe UI Variable Small", "Segoe UI Variable Text", "Segoe UI"))
+        self._families = {"display": fam_disp, "semibold": fam_semi, "text": fam_text, "small": fam_small}
+        semi_style = 0 if semi_name == "Segoe UI Semibold" else 1
+
+        # Optical & weight-matched typography scale (UnitPixel = 2)
         font_specs = {
-            "big_title": (18.5, 1),
-            "ring_time": (28.0, 1),
-            "title":     (14.5, 1),
-            "lyric":     (13.6, 1),
-            "lyric_sm":  (11.6, 1),
-            "bold":      (12.2, 1),
-            "sub":       (11.4, 0),
-            "small":     (10.8, 0),
-            "small_sm":  (9.6, 0),
-            "smallb":    (10.8, 1),
-            "tiny":      (9.5, 1),
-            "huge":      (23.5, 1),
+            "big_title": ("display",  19.5, 1),
+            "ring_time": ("display",  30.0, 1),
+            "huge":      ("display",  24.5, 1),
+            "title":     ("display",  15.0, 1),
+            "lyric":     ("display",  14.0, 1),
+            "lyric_sm":  ("semibold", 12.0, semi_style),
+            "bold":      ("semibold", 12.4, semi_style),
+            "sub":       ("text",     11.6, 0),
+            "small":     ("text",     11.0, 0),
+            "small_sm":  ("small",     9.8, 0),
+            "smallb":    ("semibold", 11.0, semi_style),
+            "tiny":      ("semibold",  9.8, semi_style),
         }
-        for k, (sz, style) in font_specs.items():
+        for k, (fkey, sz, style) in font_specs.items():
             f = ctypes.c_void_p()
-            gdiplus.GdipCreateFont(self._family, ctypes.c_float(sz), style, 2, ctypes.byref(f))
+            fam_ptr = self._families[fkey]
+            gdiplus.GdipCreateFont(fam_ptr, ctypes.c_float(sz), style, 2, ctypes.byref(f))
             self._fonts[k] = f
 
-        # StringFormats: left, center, right (all vertically centered, no-wrap, ellipsis trimming)
+        # Typographic StringFormat clones (crisp kerning, no extra GDI+ side-bearings!)
+        gen_typo = ctypes.c_void_p()
+        gdiplus.GdipStringFormatGetGenericTypographic(ctypes.byref(gen_typo))
         for name, align in (("left", 0), ("center", 1), ("right", 2)):
             sf = ctypes.c_void_p()
-            gdiplus.GdipCreateStringFormat(0, 0, ctypes.byref(sf))
+            if gen_typo.value:
+                gdiplus.GdipCloneStringFormat(gen_typo, ctypes.byref(sf))
+            else:
+                gdiplus.GdipCreateStringFormat(0, 0, ctypes.byref(sf))
             gdiplus.GdipSetStringFormatAlign(sf, align)
             gdiplus.GdipSetStringFormatLineAlign(sf, 1)  # vertical center
             gdiplus.GdipSetStringFormatFlags(sf, 0x00001000)  # StringFormatFlagsNoWrap
@@ -342,14 +417,18 @@ class UiRenderer:
             self._fmts[name] = sf
 
         sf_raw = ctypes.c_void_p()
-        gdiplus.GdipCreateStringFormat(0, 0, ctypes.byref(sf_raw))
+        if gen_typo.value:
+            gdiplus.GdipCloneStringFormat(gen_typo, ctypes.byref(sf_raw))
+        else:
+            gdiplus.GdipCreateStringFormat(0, 0, ctypes.byref(sf_raw))
         gdiplus.GdipSetStringFormatAlign(sf_raw, 0)
         gdiplus.GdipSetStringFormatLineAlign(sf_raw, 1)
         gdiplus.GdipSetStringFormatFlags(sf_raw, 0x00001000)  # StringFormatFlagsNoWrap
-        gdiplus.GdipSetStringFormatTrimming(sf_raw, 0)  # StringTrimmingNone (for exact measure & marquee)
+        gdiplus.GdipSetStringFormatTrimming(sf_raw, 0)  # StringTrimmingNone
         self._fmts["left_raw"] = sf_raw
 
         gdiplus.GdipCreateSolidFill(0xFFFFFFFF, ctypes.byref(self._solid_brush))
+        gdiplus.GdipCreateImageAttributes(ctypes.byref(self._img_attr))
         return self._create_surface(int(math.ceil(self.canvas_w * self._dpi_scale)),
                                     int(math.ceil(self.canvas_h * self._dpi_scale)))
 
@@ -387,6 +466,9 @@ class UiRenderer:
             gdiplus.GdipDisposeImage(self._art_img)
             self._art_img = ctypes.c_void_p()
             self._art_ver = -1
+        if self._img_attr.value:
+            gdiplus.GdipDisposeImageAttributes(self._img_attr)
+            self._img_attr = ctypes.c_void_p()
         if self._solid_brush.value:
             gdiplus.GdipDeleteBrush(self._solid_brush)
             self._solid_brush = ctypes.c_void_p()
@@ -398,9 +480,10 @@ class UiRenderer:
             if sf.value:
                 gdiplus.GdipDeleteStringFormat(sf)
         self._fmts.clear()
-        if self._family.value:
-            gdiplus.GdipDeleteFontFamily(self._family)
-            self._family = ctypes.c_void_p()
+        for fam in self._families.values():
+            if fam.value:
+                gdiplus.GdipDeleteFontFamily(fam)
+        self._families.clear()
         if self._token.value:
             gdiplus.GdiplusShutdown(self._token)
             self._token = ctypes.c_void_p()
@@ -466,9 +549,33 @@ class UiRenderer:
         self._hits.append(HitRegion(x, y, w, h, hit_id, idx))
 
     # ---------- Drawing Primitives ----------
+    def _col(self, argb: int) -> int:
+        return argb if self._alpha_mul >= 0.999 else _with_alpha(argb, self._alpha_mul)
+
     def _brush(self, argb: int) -> ctypes.c_void_p:
-        gdiplus.GdipSetSolidFillColor(self._solid_brush, argb)
+        gdiplus.GdipSetSolidFillColor(self._solid_brush, self._col(argb))
         return self._solid_brush
+
+    def _draw_image_rect(self, g, img, x: float, y: float, w: float, h: float) -> None:
+        if not img or not img.value:
+            return
+        if self._alpha_mul >= 0.995 or not self._img_attr.value:
+            gdiplus.GdipDrawImageRect(g, img, x, y, w, h)
+            return
+        iw = ctypes.c_uint(0)
+        ih = ctypes.c_uint(0)
+        gdiplus.GdipGetImageWidth(img, ctypes.byref(iw))
+        gdiplus.GdipGetImageHeight(img, ctypes.byref(ih))
+        if iw.value == 0 or ih.value == 0:
+            return
+        cm = ColorMatrix()
+        cm.m[0][0] = cm.m[1][1] = cm.m[2][2] = cm.m[4][4] = 1.0
+        cm.m[3][3] = max(0.0, min(1.0, self._alpha_mul))
+        gdiplus.GdipSetImageAttributesColorMatrix(self._img_attr, 0, True, ctypes.byref(cm), None, 0)
+        gdiplus.GdipDrawImageRectRect(
+            g, img, x, y, w, h, 0.0, 0.0, float(iw.value), float(ih.value),
+            2, self._img_attr, None, None,
+        )
 
     def _make_rrect_path(self, x: float, y: float, w: float, h: float, r: float, flat_edge: str = "none") -> ctypes.c_void_p:
         r = max(0.5, min(r, w * 0.5, h * 0.5))
@@ -517,7 +624,7 @@ class UiRenderer:
     def _stroke_rrect(self, g, x: float, y: float, w: float, h: float, r: float, argb: int, width: float = 1.0, flat_edge: str = "none") -> None:
         p = self._make_rrect_path(x, y, w, h, r, flat_edge)
         pen = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(argb, ctypes.c_float(width), 2, ctypes.byref(pen))
+        gdiplus.GdipCreatePen1(self._col(argb), ctypes.c_float(width), 2, ctypes.byref(pen))
         gdiplus.GdipDrawPath(g, pen, p)
         gdiplus.GdipDeletePen(pen)
         gdiplus.GdipDeletePath(p)
@@ -527,13 +634,13 @@ class UiRenderer:
 
     def _stroke_circle(self, g, cx: float, cy: float, r: float, argb: int, width: float = 1.5) -> None:
         pen = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(argb, ctypes.c_float(width), 2, ctypes.byref(pen))
+        gdiplus.GdipCreatePen1(self._col(argb), ctypes.c_float(width), 2, ctypes.byref(pen))
         gdiplus.GdipDrawEllipse(g, pen, cx - r, cy - r, r * 2.0, r * 2.0)
         gdiplus.GdipDeletePen(pen)
 
     def _line(self, g, x1: float, y1: float, x2: float, y2: float, argb: int, width: float = 1.5) -> None:
         pen = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(argb, ctypes.c_float(width), 2, ctypes.byref(pen))
+        gdiplus.GdipCreatePen1(self._col(argb), ctypes.c_float(width), 2, ctypes.byref(pen))
         gdiplus.GdipSetPenStartCap(pen, 2)  # Round
         gdiplus.GdipSetPenEndCap(pen, 2)
         gdiplus.GdipDrawLine(g, pen, x1, y1, x2, y2)
@@ -556,7 +663,7 @@ class UiRenderer:
             g, text, -1, self._fonts[font_key], ctypes.byref(layout),
             self._fmts["left_raw"], ctypes.byref(bound), ctypes.byref(chars_fit), ctypes.byref(lines_fit),
         )
-        return float(bound.Width) + 6.0
+        return float(bound.Width) + 4.0
 
     def _draw_lyric_text(self, g, slot: str, text: str, x: float, y: float, w: float, h: float,
                          color: int, anim_time: float, is_playing: bool,
@@ -564,13 +671,26 @@ class UiRenderer:
                          allow_marquee: bool = True) -> None:
         if not text or w <= 4.0:
             return
+        # Smooth float-up + fade-in whenever the lyric line advances (first appearance renders crisp at 100%)
+        prev_e, start_e = self._lyric_enter.get(slot, ("", -10.0))
+        if prev_e != text:
+            start_e = anim_time if prev_e else -10.0
+            self._lyric_enter[slot] = (text, start_e)
+        el_e = anim_time - start_e
+        if is_playing and start_e >= 0.0 and 0.0 <= el_e < 0.24:
+            et = _ease_out_cubic(el_e / 0.24)
+            y_off = (1.0 - et) * 6.5
+            color = _with_alpha(color, 0.20 + 0.80 * et)
+        else:
+            y_off = 0.0
+
         tw = self._measure_text_w(g, text, primary_font)
         if tw <= w - 4.0:
-            self._text(g, text, x, y, w, h, primary_font, color, "left")
+            self._text(g, text, x, y + y_off, w, h, primary_font, color, "left")
             return
         tw2 = self._measure_text_w(g, text, fallback_font)
         if tw2 <= w - 4.0 or not allow_marquee:
-            self._text(g, text, x, y, w, h, fallback_font, color, "left")
+            self._text(g, text, x, y + y_off, w, h, fallback_font, color, "left")
             return
 
         # Smooth marquee scroll when even the stepped-down font exceeds dedicated space
@@ -595,7 +715,7 @@ class UiRenderer:
         state = ctypes.c_uint32(0)
         gdiplus.GdipSaveGraphics(g, ctypes.byref(state))
         gdiplus.GdipSetClipRect(g, x, y, w, h, 1)  # CombineModeIntersect (preserves outer capsule clip!)
-        rf = RectF(x - off, y, tw2 + 24.0, h)
+        rf = RectF(x - off, y + y_off, tw2 + 24.0, h)
         gdiplus.GdipDrawString(g, text, -1, self._fonts[fallback_font], ctypes.byref(rf), self._fmts["left_raw"], self._brush(color))
         gdiplus.GdipRestoreGraphics(g, state)
 
@@ -609,7 +729,7 @@ class UiRenderer:
         for i, rad in enumerate((s * 0.48, s * 0.84, s * 1.20)):
             col = (color if i < lit else 0x45FFFFFF) if connected else 0x55EF4444
             pen = ctypes.c_void_p()
-            gdiplus.GdipCreatePen1(col, ctypes.c_float(max(1.4, size * 0.115)), 2, ctypes.byref(pen))
+            gdiplus.GdipCreatePen1(self._col(col), ctypes.c_float(max(1.4, size * 0.115)), 2, ctypes.byref(pen))
             gdiplus.GdipSetPenStartCap(pen, 2)
             gdiplus.GdipSetPenEndCap(pen, 2)
             gdiplus.GdipDrawArc(g, pen, cx - rad, dot_y - rad, rad * 2.0, rad * 2.0, 226.0, 88.0)
@@ -645,13 +765,21 @@ class UiRenderer:
     def _draw_equalizer(self, g, x: float, cy: float, max_h: float, bars: int, animated: bool, peak: float, t: float, color: int) -> None:
         bw = 2.8
         gap = 2.4
-        amp = min(1.0, max(0.35, peak * 2.4)) if animated else 0.25
+        amp = min(1.0, max(0.36, peak * 2.5)) if animated else 0.22
         for i in range(bars):
             if animated:
-                wave = 0.5 + 0.5 * math.sin(t * (5.4 + i * 1.35) + i * 1.5)
-                bh = max(3.5, max_h * (0.22 + 0.78 * wave * amp))
+                w1 = 0.5 + 0.5 * math.sin(t * (5.0 + i * 1.25) + i * 1.4)
+                w2 = 0.5 + 0.5 * math.sin(t * (9.2 + i * 0.8) + i * 2.6)
+                target = max(0.18, (0.20 + 0.80 * (0.68 * w1 + 0.32 * w2) * amp))
             else:
-                bh = 4.0
+                target = 0.20
+            cur = self._eq_levels[i] if i < len(self._eq_levels) else target
+            # Fast rise, organic softer fall (Apple Music feel)
+            rate = 0.46 if target > cur else 0.24
+            lvl = cur + (target - cur) * rate
+            if i < len(self._eq_levels):
+                self._eq_levels[i] = lvl
+            bh = max(3.5, max_h * lvl)
             self._fill_rrect(g, x + i * (bw + gap), cy - bh * 0.5, bw, bh, 1.4, color)
 
     def _draw_weather_icon(self, g, cx: float, cy: float, size: float, code: int, is_day: bool) -> None:
@@ -724,7 +852,7 @@ class UiRenderer:
             gdiplus.GdipFillPath(g, self._brush(color), p)
         else:
             pen = ctypes.c_void_p()
-            gdiplus.GdipCreatePen1(color, ctypes.c_float(1.6), 2, ctypes.byref(pen))
+            gdiplus.GdipCreatePen1(self._col(color), ctypes.c_float(1.6), 2, ctypes.byref(pen))
             gdiplus.GdipSetPenLineJoin(pen, 2)
             gdiplus.GdipDrawPath(g, pen, p)
             gdiplus.GdipDeletePen(pen)
@@ -761,7 +889,7 @@ class UiRenderer:
         cp = self._make_rrect_path(x, y, w, h, r)
         lb = ctypes.c_void_p()
         p1, p2 = PointF(x, y), PointF(x + w, y + h)
-        gdiplus.GdipCreateLineBrush(ctypes.byref(p1), ctypes.byref(p2), th.card_bg2, th.card_bg, 3, ctypes.byref(lb))
+        gdiplus.GdipCreateLineBrush(ctypes.byref(p1), ctypes.byref(p2), self._col(th.card_bg2), self._col(th.card_bg), 3, ctypes.byref(lb))
         gdiplus.GdipFillPath(g, lb, cp)
         gdiplus.GdipDeleteBrush(lb)
         gdiplus.GdipDeletePath(cp)
@@ -813,7 +941,7 @@ class UiRenderer:
     def _draw_dashed_rrect(self, g, x: float, y: float, w: float, h: float, r: float, argb: int, width: float = 1.6) -> None:
         p = self._make_rrect_path(x, y, w, h, r)
         pen = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(argb, ctypes.c_float(width), 2, ctypes.byref(pen))
+        gdiplus.GdipCreatePen1(self._col(argb), ctypes.c_float(width), 2, ctypes.byref(pen))
         gdiplus.GdipSetPenDashStyle(pen, 1)  # DashStyleDash
         gdiplus.GdipDrawPath(g, pen, p)
         gdiplus.GdipDeletePen(pen)
@@ -936,6 +1064,23 @@ class UiRenderer:
     # ---------- Layers ----------
     def _draw_idle(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
         th = self._get_th(st)
+        prev_a = self._alpha_mul
+        sv = ctypes.c_uint32(0)
+        has_sv = False
+        if st.slide_enter < 0.995:
+            et = _ease_out_cubic(st.slide_enter)
+            gdiplus.GdipSaveGraphics(g, ctypes.byref(sv))
+            gdiplus.GdipTranslateWorldTransform(g, ctypes.c_float(0.0), ctypes.c_float((1.0 - et) * 8.0), 0)
+            self._alpha_mul = prev_a * _smoothstep(st.slide_enter)
+            has_sv = True
+        try:
+            self._draw_idle_inner(g, st, th, x, y, w, h)
+        finally:
+            self._alpha_mul = prev_a
+            if has_sv:
+                gdiplus.GdipRestoreGraphics(g, sv)
+
+    def _draw_idle_inner(self, g, st: RenderState, th, x: float, y: float, w: float, h: float) -> None:
         cy = y + h * 0.5
         pad = 13.0
 
@@ -1014,7 +1159,7 @@ class UiRenderer:
         cp = self._make_rrect_path(x, y, sz, sz, rad)
         gdiplus.GdipSetClipPath(g, cp, 1)  # CombineModeIntersect (preserves outer pill clip!)
         gdiplus.GdipSetInterpolationMode(g, 7)  # HighQualityBicubic
-        gdiplus.GdipDrawImageRect(g, img, x, y, sz, sz)
+        self._draw_image_rect(g, img, x, y, sz, sz)
         gdiplus.GdipDeletePath(cp)
         gdiplus.GdipRestoreGraphics(g, state)
         self._stroke_rrect(g, x, y, sz, sz, rad, _with_alpha(accent, 0.35), 1.0)
@@ -1195,7 +1340,8 @@ class UiRenderer:
         live_m = bool(st.media and st.media.has_media and st.media.is_playing)
         is_sp = bool(live_m and st.media and st.media.is_spotify)
         dot_col = st.toast.accent if has_net_alert else (0xFF1DB954 if is_sp else th.accent_strong)
-        self._fill_circle(g, x + pad + 13.0, cy, 6.2, _with_alpha(dot_col, 0.22))
+        pulse = (0.5 + 0.5 * math.sin(st.anim_time * 2.4)) if (live_m or has_net_alert) else 0.0
+        self._fill_circle(g, x + pad + 13.0, cy, 6.0 + 1.35 * pulse, _with_alpha(dot_col, 0.20 + 0.12 * pulse))
         self._fill_circle(g, x + pad + 13.0, cy, 3.6, dot_col)
         chip_txt = st.toast.title if has_net_alert else ("Spotify" if is_sp else (st.media.app_name if live_m else "Shefo Island"))
         self._text(g, chip_txt, x + pad + 24.0, top_y, brand_w - 30.0, hdr_h, "smallb", th.text, "left")
@@ -1247,6 +1393,10 @@ class UiRenderer:
         self._stroke_rrect(g, seg_x, top_y, seg_w, hdr_h, 16.0, th.border, 1.0)
         tab_w = (seg_w - 8.0) / 5.0
         compact_nav = (tab_w < 61.0)
+        tpos = float(st.tab) if st.tab_anim_pos < 0.0 else max(0.0, min(4.0, st.tab_anim_pos))
+        if st.tab <= 4:
+            ind_x = seg_x + 4.0 + tpos * tab_w
+            self._fill_rrect(g, ind_x, top_y + 3.0, tab_w - 2.0, hdr_h - 6.0, 13.0, th.accent)
         for i, name in enumerate(tabs):
             tx = seg_x + 4.0 + i * tab_w
             ty = top_y + 3.0
@@ -1255,17 +1405,17 @@ class UiRenderer:
             self._add_hit(tx, ty, tw, th_h, "tab", i)
             active = (st.tab == i)
             hov = (st.hover_id == "tab" and st.hover_index == i)
-            if active:
-                self._fill_rrect(g, tx, ty, tw, th_h, 13.0, th.accent)
-            elif hov:
+            if hov and not active:
                 self._fill_rrect(g, tx, ty, tw, th_h, 13.0, th.panel)
-            fg = th.on_accent if active else (th.text if hov else th.muted)
+            base_fg = th.text if hov else th.muted
+            prox = max(0.0, 1.0 - abs(i - tpos)) if st.tab <= 4 else 0.0
+            fg = _lerp_argb(base_fg, th.on_accent, prox)
             icon_cx = tx + (11.0 if compact_nav else 13.0)
             self._draw_tab_icon(g, i, icon_cx, cy, fg)
             txt_x = tx + (18.5 if compact_nav else 21.0)
             self._text(g, name, txt_x, ty, tw - (txt_x - tx) - 2.0, th_h, "tiny" if compact_nav else "smallb", fg, "left")
             if i == 2 and st.cfg and st.cfg.shelf_items:
-                self._fill_circle(g, tx + tw - 8.5, ty + 8.0, 2.1, th.on_accent if active else th.accent2_strong)
+                self._fill_circle(g, tx + tw - 8.5, ty + 8.0, 2.1, _lerp_argb(th.accent2_strong, th.on_accent, prox))
 
         # Hairline divider
         div_y = top_y + hdr_h + 10.0
@@ -1274,18 +1424,33 @@ class UiRenderer:
         bx, by = x + pad, div_y + 12.0
         bw, bh = w - pad * 2.0, (y + h - 16.0) - by
 
-        if st.tab == 0:
-            self._draw_media_tab(g, st, bx, by, bw, bh)
-        elif st.tab == 1:
-            self._draw_apps_tab(g, st, bx, by, bw, bh)
-        elif st.tab == 2:
-            self._draw_shelf_tab(g, st, bx, by, bw, bh)
-        elif st.tab == 3:
-            self._draw_timer_tab(g, st, bx, by, bw, bh)
-        elif st.tab == 4:
-            self._draw_system_tab(g, st, bx, by, bw, bh)
-        elif st.tab == 5:
-            self._draw_settings_tab(g, st, bx, by, bw, bh)
+        prev_a = self._alpha_mul
+        sv_tab = ctypes.c_uint32(0)
+        has_sv_tab = False
+        if st.tab_enter < 0.995:
+            te = _ease_out_cubic(st.tab_enter)
+            dx_slide = st.tab_dir * (1.0 - te) * 16.0
+            gdiplus.GdipSaveGraphics(g, ctypes.byref(sv_tab))
+            gdiplus.GdipTranslateWorldTransform(g, ctypes.c_float(dx_slide), ctypes.c_float(0.0), 0)
+            self._alpha_mul = prev_a * _smoothstep(st.tab_enter)
+            has_sv_tab = True
+        try:
+            if st.tab == 0:
+                self._draw_media_tab(g, st, bx, by, bw, bh)
+            elif st.tab == 1:
+                self._draw_apps_tab(g, st, bx, by, bw, bh)
+            elif st.tab == 2:
+                self._draw_shelf_tab(g, st, bx, by, bw, bh)
+            elif st.tab == 3:
+                self._draw_timer_tab(g, st, bx, by, bw, bh)
+            elif st.tab == 4:
+                self._draw_system_tab(g, st, bx, by, bw, bh)
+            elif st.tab == 5:
+                self._draw_settings_tab(g, st, bx, by, bw, bh)
+        finally:
+            self._alpha_mul = prev_a
+            if has_sv_tab:
+                gdiplus.GdipRestoreGraphics(g, sv_tab)
 
     def _draw_media_tab(self, g, st: RenderState, x: float, y: float, w: float, h: float) -> None:
         th = self._get_th(st)
@@ -1305,7 +1470,7 @@ class UiRenderer:
             gdiplus.GdipSetClipPath(g, cp, 1)
             lb = ctypes.c_void_p()
             p1, p2 = PointF(ax, ay), PointF(ax + art_sz * 0.4, ay + art_sz)
-            gdiplus.GdipCreateLineBrush(ctypes.byref(p1), ctypes.byref(p2), th.accent2, th.accent, 3, ctypes.byref(lb))
+            gdiplus.GdipCreateLineBrush(ctypes.byref(p1), ctypes.byref(p2), self._col(th.accent2), self._col(th.accent), 3, ctypes.byref(lb))
             gdiplus.GdipFillRectangle(g, lb, ax, ay, art_sz, art_sz)
             gdiplus.GdipDeleteBrush(lb)
             self._fill_circle(g, ax + art_sz * 0.72, ay + art_sz * 0.28, 17.0, 0xEBFFF3D6)
@@ -1331,16 +1496,20 @@ class UiRenderer:
             sub = f"{st.media.artist} \u00b7 {st.media.album}" if (st.media.album and st.media.album.lower() != st.media.title.lower()) else (st.media.artist or "Playing")
             self._text(g, sub, rx, y + 41.0, rw - 114.0, 16.0, "sub", th.muted, "left")
 
-            # Circular Heart (warm peach fill when liked!) + Notch Pin + Equalizer
+            # Circular Heart (elastic pop + expanding ripple!) + Notch Pin + Equalizer
             act_y = y + 10.0
             like_x = x + w - 104.0
             self._add_hit(like_x, act_y, 32.0, 32.0, "media_like")
             hov_lk = (st.hover_id == "media_like")
             lk_bg = th.accent2 if st.media_liked else (th.panel if hov_lk else th.card_bg)
+            if st.heart_ripple > 0.01:
+                rr = 14.0 + st.heart_ripple * 11.5
+                ra = (1.0 - st.heart_ripple) * 0.65
+                self._stroke_circle(g, like_x + 16.0, act_y + 16.0, rr, _with_alpha(0xFFE86A5E, ra), 1.8)
             self._fill_circle(g, like_x + 16.0, act_y + 16.0, 16.0, lk_bg)
             self._stroke_circle(g, like_x + 16.0, act_y + 16.0, 15.5, th.border, 1.0)
             lk_col = 0xFFE86A5E if st.media_liked else (th.text if hov_lk else th.faint)
-            self._draw_heart_icon(g, like_x + 16.0, act_y + 16.0, 12.5, st.media_liked, lk_col)
+            self._draw_heart_icon(g, like_x + 16.0, act_y + 16.0, 12.5 * max(0.7, min(1.5, st.heart_scale)), st.media_liked, lk_col)
 
             mpin_x = x + w - 66.0
             self._add_hit(mpin_x, act_y + 2.0, 28.0, 28.0, "lyrics_pin")
@@ -1361,7 +1530,7 @@ class UiRenderer:
                 cp_bar = self._make_rrect_path(rx + 0.5, ly_box_y + 2.0, 4.5, ly_h - 4.0, 2.2)
                 blb = ctypes.c_void_p()
                 bp1, bp2 = PointF(rx, ly_box_y), PointF(rx, ly_box_y + ly_h)
-                gdiplus.GdipCreateLineBrush(ctypes.byref(bp1), ctypes.byref(bp2), th.accent2, th.accent, 3, ctypes.byref(blb))
+                gdiplus.GdipCreateLineBrush(ctypes.byref(bp1), ctypes.byref(bp2), self._col(th.accent2), self._col(th.accent), 3, ctypes.byref(blb))
                 gdiplus.GdipFillPath(g, blb, cp_bar)
                 gdiplus.GdipDeleteBrush(blb)
                 gdiplus.GdipDeletePath(cp_bar)
@@ -1441,7 +1610,7 @@ class UiRenderer:
         gdiplus.GdipDeletePath(p)
 
         plx = rx + 64.0
-        circle_btn(plx, 22.0, "media_toggle", True)
+        circle_btn(plx, 22.0 * max(0.82, min(1.18, st.play_scale)), "media_toggle", True)
         if has and st.media and st.media.is_playing:
             self._fill_rrect(g, plx - 5.5, ctl_y - 7.0, 3.8, 14.0, 1.3, th.on_accent)
             self._fill_rrect(g, plx + 1.7, ctl_y - 7.0, 3.8, 14.0, 1.3, th.on_accent)
@@ -1624,15 +1793,19 @@ class UiRenderer:
             r, c = divmod(i, cols)
             tx, ty = x + c * (tw + gap), gt + r * (th_h + gap)
             hov = (st.hover_id == "app_tile" and st.hover_index == i)
-            self._draw_soft_card(g, tx, ty - (2.0 if hov else 0.0), tw, th_h, 18.0, th)
-            if hov:
-                self._stroke_rrect(g, tx + 0.5, ty - 1.5, tw - 1.0, th_h - 1.0, 17.5, th.accent_strong, 1.4)
+            lift = st.app_lifts[i] if i < len(st.app_lifts) else (1.0 if hov else 0.0)
+            lift_y = 3.0 * lift
+            self._draw_soft_card(g, tx, ty - lift_y, tw, th_h, 18.0, th)
+            if lift > 0.02:
+                self._stroke_rrect(g, tx + 0.5, ty - lift_y + 0.5, tw - 1.0, th_h - 1.0, 17.5,
+                                   _with_alpha(th.accent_strong, 0.90 * lift), 1.4)
 
             tbg = tile_bgs[i % 3]
             tfg = tile_fgs[i % 3]
             box_sz = 38.0
-            ico_sz = 28.0 if th_h >= 84.0 else 26.0
-            by = ty + th_h * 0.5 - box_sz * 0.5 - (2.0 if hov else 0.0)
+            base_ico = 28.0 if th_h >= 84.0 else 26.0
+            ico_sz = base_ico * (1.0 + 0.08 * lift)
+            by = ty + th_h * 0.5 - box_sz * 0.5 - lift_y
             icon_bmp = self._get_app_icon_bitmap(app.path)
             if icon_bmp and icon_bmp.value:
                 tint_bg = _with_alpha(tbg, 0.42 if th.is_light else 0.20)
@@ -1640,11 +1813,11 @@ class UiRenderer:
                 self._stroke_rrect(g, tx + 11.0, by, box_sz, box_sz, 12.0, th.border, 0.9)
                 pad_i = (box_sz - ico_sz) * 0.5
                 gdiplus.GdipSetInterpolationMode(g, 7)
-                gdiplus.GdipDrawImageRect(g, icon_bmp, tx + 11.0 + pad_i, by + pad_i, ico_sz, ico_sz)
+                self._draw_image_rect(g, icon_bmp, tx + 11.0 + pad_i, by + pad_i, ico_sz, ico_sz)
             else:
                 self._fill_rrect(g, tx + 11.0, by, box_sz, box_sz, 12.0, tbg)
                 self._text(g, app.name[:1].upper(), tx + 11.0, by, box_sz, box_sz, "bold", tfg, "center")
-            self._text(g, app.name, tx + 57.0, ty - (2.0 if hov else 0.0), tw - 65.0, th_h, "bold", th.text, "left")
+            self._text(g, app.name, tx + 57.0, ty - lift_y, tw - 65.0, th_h, "bold", th.text, "left")
 
             if st.apps_edit:
                 self._add_hit(tx + tw - 22.0, ty + 5.0, 18.0, 18.0, "app_remove", i)
@@ -1752,7 +1925,7 @@ class UiRenderer:
                     cp = self._make_rrect_path(tx + 7.0, ty + 7.0, 34.0, 34.0, 9.0)
                     gdiplus.GdipSetClipPath(g, cp, 1)
                     gdiplus.GdipSetInterpolationMode(g, 7)
-                    gdiplus.GdipDrawImageRect(g, thumb, tx + 7.0, ty + 7.0, 34.0, 34.0)
+                    self._draw_image_rect(g, thumb, tx + 7.0, ty + 7.0, 34.0, 34.0)
                     gdiplus.GdipDeletePath(cp)
                     gdiplus.GdipRestoreGraphics(g, state)
                     self._stroke_rrect(g, tx + 7.0, ty + 7.0, 34.0, 34.0, 9.0, th.border, 0.9)
@@ -1790,7 +1963,7 @@ class UiRenderer:
         ring_col = th.accent2_strong if st.timer.focus_mode and not st.timer.on_break else th.accent_strong
         if frac > 0.005:
             pen = ctypes.c_void_p()
-            gdiplus.GdipCreatePen1(ring_col, ctypes.c_float(10.0), 2, ctypes.byref(pen))
+            gdiplus.GdipCreatePen1(self._col(ring_col), ctypes.c_float(10.0), 2, ctypes.byref(pen))
             gdiplus.GdipSetPenStartCap(pen, 2)
             gdiplus.GdipSetPenEndCap(pen, 2)
             gdiplus.GdipDrawArc(g, pen, cx - rad, cy - rad, rad * 2.0, rad * 2.0, -90.0, 360.0 * min(1.0, frac))
@@ -1891,7 +2064,7 @@ class UiRenderer:
                 gdiplus.GdipFillPath(g, self._brush(_with_alpha(th.accent, 0.24)), fp)
 
                 pen = ctypes.c_void_p()
-                gdiplus.GdipCreatePen1(wcol, ctypes.c_float(2.1), 2, ctypes.byref(pen))
+                gdiplus.GdipCreatePen1(self._col(wcol), ctypes.c_float(2.1), 2, ctypes.byref(pen))
                 gdiplus.GdipSetPenLineJoin(pen, 2)
                 gdiplus.GdipDrawPath(g, pen, lp)
                 gdiplus.GdipDeletePen(pen)
@@ -2039,32 +2212,32 @@ class UiRenderer:
         # Row 3: Mode (Dark/Light) + Orientation (Horiz/Vert) + Weather City
         py_lay = y + 79.0
         self._text(g, "LAYOUT", x, py_lay, 58.0, 22.0, "tiny", th.faint, "left")
-        # Dark / Light segmented pair
+        # Dark / Light segmented pair (smooth gliding thumb)
         lm_w = 104.0
         self._fill_rrect(g, tx, py_lay, lm_w, 22.0, 11.0, th.card_bg)
         self._stroke_rrect(g, tx, py_lay, lm_w, 22.0, 11.0, th.border, 1.0)
+        la = (1.0 if th.is_light else 0.0) if st.light_anim < 0.0 else max(0.0, min(1.0, st.light_anim))
+        lw_seg = lm_w * 0.5 - 2.0
+        self._fill_rrect(g, tx + 2.0 + la * lw_seg, py_lay + 2.0, lw_seg, 18.0, 9.0, th.accent2)
         for li, llbl in enumerate(("Dark", "Light")):
-            lx = tx + 2.0 + li * (lm_w * 0.5 - 2.0)
-            lw = lm_w * 0.5 - 2.0
-            self._add_hit(lx, py_lay + 2.0, lw, 18.0, "light_mode", li)
-            sel_l = (th.is_light == (li == 1))
-            if sel_l:
-                self._fill_rrect(g, lx, py_lay + 2.0, lw, 18.0, 9.0, th.accent2)
-            self._text(g, llbl, lx, py_lay + 2.0, lw, 18.0, "tiny", th.on_accent2 if sel_l else th.muted, "center")
+            lx = tx + 2.0 + li * lw_seg
+            self._add_hit(lx, py_lay + 2.0, lw_seg, 18.0, "light_mode", li)
+            prox_l = max(0.0, 1.0 - abs(li - la))
+            self._text(g, llbl, lx, py_lay + 2.0, lw_seg, 18.0, "tiny", _lerp_argb(th.muted, th.on_accent2, prox_l), "center")
 
-        # Horiz / Vert pair
+        # Horiz / Vert pair (smooth gliding thumb)
         ox = tx + lm_w + 8.0
         ow = 104.0
         self._fill_rrect(g, ox, py_lay, ow, 22.0, 11.0, th.card_bg)
         self._stroke_rrect(g, ox, py_lay, ow, 22.0, 11.0, th.border, 1.0)
+        oa = (1.0 if st.orientation == "vertical" else 0.0) if st.ori_anim < 0.0 else max(0.0, min(1.0, st.ori_anim))
+        bw_o = ow * 0.5 - 2.0
+        self._fill_rrect(g, ox + 2.0 + oa * bw_o, py_lay + 2.0, bw_o, 18.0, 9.0, th.accent)
         for oi, olbl in enumerate(("Horiz", "Vert")):
-            bx = ox + 2.0 + oi * (ow * 0.5 - 2.0)
-            bw_o = ow * 0.5 - 2.0
+            bx = ox + 2.0 + oi * bw_o
             self._add_hit(bx, py_lay + 2.0, bw_o, 18.0, "orientation", oi)
-            sel_o = ((1 if st.cfg.orientation == "vertical" else 0) == oi)
-            if sel_o:
-                self._fill_rrect(g, bx, py_lay + 2.0, bw_o, 18.0, 9.0, th.accent)
-            self._text(g, olbl, bx, py_lay + 2.0, bw_o, 18.0, "tiny", th.on_accent if sel_o else th.muted, "center")
+            prox_o = max(0.0, 1.0 - abs(oi - oa))
+            self._text(g, olbl, bx, py_lay + 2.0, bw_o, 18.0, "tiny", _lerp_argb(th.muted, th.on_accent, prox_o), "center")
 
         # Weather city pill + City (accent2) + Auto
         loc_x = ox + ow + 8.0
@@ -2133,9 +2306,12 @@ class UiRenderer:
             else:
                 self._text(g, lbl, rx + 11.0, ry, col_w - 48.0, 22.0, "small", th.text, "left")
                 sw_x, sw_cy = rx + col_w - 37.0, ry + 11.0
-                self._fill_rrect(g, sw_x, sw_cy - 6.5, 29.0, 13.0, 6.5, th.accent_strong if val else th.panel)
-                kx = (sw_x + 22.0) if val else (sw_x + 7.0)
-                self._fill_circle(g, kx, sw_cy, 4.9, 0xFFFFFFFF if (val or not th.is_light) else th.faint)
+                tv = st.toggle_anims[i] if i < len(st.toggle_anims) else (1.0 if val else 0.0)
+                tv = max(0.0, min(1.0, tv))
+                self._fill_rrect(g, sw_x, sw_cy - 6.5, 29.0, 13.0, 6.5, _lerp_argb(th.panel, th.accent_strong, tv))
+                kx = sw_x + 7.0 + tv * 15.0
+                knob_col = 0xFFFFFFFF if not th.is_light else _lerp_argb(th.faint, 0xFFFFFFFF, tv)
+                self._fill_circle(g, kx, sw_cy, 4.9, knob_col)
 
     def _draw_resize_icon(self, g, cx: float, cy: float, r: float, color: int) -> None:
         self._line(g, cx - r * 0.78, cy + r * 0.78, cx + r * 0.78, cy - r * 0.78, color, 1.3)
@@ -2245,9 +2421,12 @@ class UiRenderer:
         if gdiplus.GdipCreateFromHDC(self._mem_dc, ctypes.byref(g)) != 0 or not g.value:
             return False
         try:
+            th = self._get_th(st)
+            self._alpha_mul = 1.0
             gdiplus.GdipGraphicsClear(g, 0x00000000)  # Alpha=0 outside pill => click-through!
             gdiplus.GdipSetSmoothingMode(g, 4)        # SmoothingModeAntiAlias
-            gdiplus.GdipSetTextRenderingHint(g, 4)    # TextRenderingHintAntiAliasGridFit
+            gdiplus.GdipSetTextRenderingHint(g, 3)    # TextRenderingHintAntiAlias (silky kerning & zero shimmer)
+            gdiplus.GdipSetTextContrast(g, 6 if th.is_light else 3)
             gdiplus.GdipSetPixelOffsetMode(g, 4)      # PixelOffsetModeHalf
             gdiplus.GdipScaleWorldTransform(g, ctypes.c_float(self._dpi_scale), ctypes.c_float(self._dpi_scale), 0)
 
@@ -2296,24 +2475,54 @@ class UiRenderer:
                 gdiplus.GdipDeletePath(cp)
                 self._add_hit(px - 8.0, max(0.0, py - 4.0), pw + 16.0, ph + 14.0, "pill_body")
             else:
-                if st.mode == "expanded":
-                    # Wait until capsule is >52% open before drawing expanded content (zero squished text!)
-                    if st.morph_t >= 0.52 and pw >= 420.0 and ph >= 150.0:
+                cx_p, cy_p = px + pw * 0.5, py + ph * 0.5
+                if st.morph_t > 0.26 and pw >= 390.0 and ph >= 130.0:
+                    exp_a = _smoothstep((st.morph_t - 0.26) / 0.60)
+                    if exp_a > 0.01:
+                        sv_e = ctypes.c_uint32(0)
+                        if exp_a < 0.999:
+                            sc_e = 0.965 + 0.035 * exp_a
+                            gdiplus.GdipSaveGraphics(g, ctypes.byref(sv_e))
+                            gdiplus.GdipTranslateWorldTransform(g, ctypes.c_float(cx_p), ctypes.c_float(cy_p + (1.0 - exp_a) * 8.0), 0)
+                            gdiplus.GdipScaleWorldTransform(g, ctypes.c_float(sc_e), ctypes.c_float(sc_e), 0)
+                            gdiplus.GdipTranslateWorldTransform(g, ctypes.c_float(-cx_p), ctypes.c_float(-cy_p), 0)
+                        self._alpha_mul = exp_a
                         self._draw_expanded(g, st, px, py, pw, ph)
-                elif is_vert and st.mode in ("idle", "compact") and pw <= 90.0:
-                    self._draw_vertical_collapsed(g, st, px, py, pw, ph)
-                elif st.mode == "idle" and ph <= 64.0:
-                    self._draw_idle(g, st, px, py, pw, ph)
-                elif st.mode == "compact" and ph <= 64.0:
-                    self._draw_compact(g, st, px, py, pw, ph)
-                elif st.mode == "toast":
-                    self._draw_toast(g, st, px, py, pw, ph)
-                elif st.mode == "peek":
-                    self._draw_peek(g, st, px, py, pw, ph)
+                        self._alpha_mul = 1.0
+                        if exp_a < 0.999:
+                            gdiplus.GdipRestoreGraphics(g, sv_e)
+                if st.morph_t < 0.34 and st.mode != "expanded":
+                    cmp_a = _smoothstep(1.0 - st.morph_t / 0.34)
+                    if cmp_a > 0.01:
+                        sv_c = ctypes.c_uint32(0)
+                        if cmp_a < 0.999:
+                            sc_c = 0.95 + 0.05 * cmp_a
+                            gdiplus.GdipSaveGraphics(g, ctypes.byref(sv_c))
+                            gdiplus.GdipTranslateWorldTransform(g, ctypes.c_float(cx_p), ctypes.c_float(cy_p), 0)
+                            gdiplus.GdipScaleWorldTransform(g, ctypes.c_float(sc_c), ctypes.c_float(sc_c), 0)
+                            gdiplus.GdipTranslateWorldTransform(g, ctypes.c_float(-cx_p), ctypes.c_float(-cy_p), 0)
+                        self._alpha_mul = cmp_a
+                        if is_vert and st.mode in ("idle", "compact") and pw <= 90.0:
+                            self._draw_vertical_collapsed(g, st, px, py, pw, ph)
+                        elif st.mode == "idle" and ph <= 64.0:
+                            self._draw_idle(g, st, px, py, pw, ph)
+                        elif st.mode == "compact" and ph <= 64.0:
+                            self._draw_compact(g, st, px, py, pw, ph)
+                        elif st.mode == "toast":
+                            self._draw_toast(g, st, px, py, pw, ph)
+                        elif st.mode == "peek":
+                            self._draw_peek(g, st, px, py, pw, ph)
+                        self._alpha_mul = 1.0
+                        if cmp_a < 0.999:
+                            gdiplus.GdipRestoreGraphics(g, sv_c)
                 gdiplus.GdipResetClip(g)
                 gdiplus.GdipDeletePath(cp)
-                if st.mode == "expanded" and st.resize_mode and st.morph_t >= 0.85:
-                    self._draw_resize_controls(g, st, px, py, pw, ph, pr)
+                rz_a = (1.0 if st.resize_mode else 0.0) if st.resize_anim < 0.0 else st.resize_anim
+                if st.mode == "expanded" and rz_a > 0.02 and st.morph_t >= 0.72:
+                    ins = (1.0 - _ease_out_cubic(rz_a)) * 6.0
+                    self._alpha_mul = _smoothstep(rz_a)
+                    self._draw_resize_controls(g, st, px + ins, py + ins * 0.6, max(40.0, pw - ins * 2.0), max(40.0, ph - ins * 1.2), pr)
+                    self._alpha_mul = 1.0
                 self._add_hit(px, py, pw, ph, "pill_body")
         finally:
             gdiplus.GdipDeleteGraphics(g)

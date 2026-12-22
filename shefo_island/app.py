@@ -266,6 +266,29 @@ class IslandApp:
         self.sp_r = SpringVal(22.0 if self.cfg.orientation == "vertical" else 17.0)
         self.sp_morph = SpringVal(0.0)
         self.sp_app_y = SpringVal(0.0)
+        self.sp_tab_idx = SpringVal(0.0)
+        self.sp_tab_enter = SpringVal(1.0)
+        self.tab_dir = 0
+        self.sp_slide_enter = SpringVal(1.0)
+        self.sp_resize = SpringVal(0.0)
+        self.sp_heart = SpringVal(1.0)
+        self.heart_ripple = 0.0
+        self.sp_play = SpringVal(1.0)
+        self.sp_light = SpringVal(1.0 if self.cfg.light_mode else 0.0)
+        self.sp_ori = SpringVal(1.0 if self.cfg.orientation == "vertical" else 0.0)
+        self.sp_toggles = [
+            SpringVal(1.0 if v else 0.0) for v in (
+                self.cfg.launch_at_startup,
+                self.cfg.show_lyrics,
+                self.cfg.smart_app_offset,
+                self.cfg.hide_in_fullscreen,
+                False,
+                self.cfg.net_toasts and self.cfg.hud_toasts,
+            )
+        ]
+        self.sp_app_lifts = [SpringVal(0.0) for _ in range(8)]
+        self._last_lyric_line = ""
+        self._lyric_anim_until = 0.0
         self.anim_running = False
         self.last_anim_t = time.monotonic()
         self.anim_time = 0.0
@@ -454,6 +477,7 @@ class IslandApp:
             bottom = self.win_y + round(self.sp_app_y.cur * self.dpi_scale) + (py + ph) * self.dpi_scale + (38.0 * self.dpi_scale if self.resize_mode else 0.0)
             if not (left <= pt.x <= right and top <= pt.y <= bottom):
                 self.resize_mode = False
+                self.sp_resize.target = 0.0
                 self.expanded = False
                 self.apps_edit = False
                 self.hover_expand_at = 0.0
@@ -598,6 +622,18 @@ class IslandApp:
             hover_index=self.hover_index,
             resize_mode=self.resize_mode,
             resizing_edge=self.resizing_edge,
+            tab_anim_pos=self.sp_tab_idx.cur,
+            tab_enter=max(0.0, min(1.0, self.sp_tab_enter.cur)),
+            tab_dir=self.tab_dir,
+            slide_enter=max(0.0, min(1.0, self.sp_slide_enter.cur)),
+            resize_anim=max(0.0, min(1.0, self.sp_resize.cur)),
+            heart_scale=self.sp_heart.cur,
+            heart_ripple=self.heart_ripple,
+            play_scale=self.sp_play.cur,
+            light_anim=max(0.0, min(1.0, self.sp_light.cur)),
+            ori_anim=max(0.0, min(1.0, self.sp_ori.cur)),
+            toggle_anims=tuple(max(0.0, min(1.0, sp.cur)) for sp in self.sp_toggles),
+            app_lifts=tuple(max(0.0, min(1.0, sp.cur)) for sp in self.sp_app_lifts),
             cfg=self.cfg,
             sys=self.sys,
             media=self.media,
@@ -636,21 +672,54 @@ class IslandApp:
             self.media.audio_peak = self.tel.get_audio_peak()
 
         self._compute_targets()
-        # Critically-damped smooth Apple-style spring curves (1ms timer precision, sub-stepped)
+        # Staggered Apple Dynamic Island spring curves (lively organic open, crisp settle close)
         opening = (self.sp_morph.target > 0.5)
-        stiff = 185.0 if opening else 210.0
-        damp = 26.5 if opening else 29.0
-        mw = self.sp_w.step(dt, stiff, damp)
-        mh = self.sp_h.step(dt, stiff, damp)
-        mr = self.sp_r.step(dt, stiff, damp)
-        mm = self.sp_morph.step(dt, 200.0, 27.5)
+        if opening:
+            mw = self.sp_w.step(dt, 240.0, 24.5)
+            mh = self.sp_h.step(dt, 195.0, 23.5)
+            mr = self.sp_r.step(dt, 210.0, 25.0)
+            mm = self.sp_morph.step(dt, 215.0, 26.5)
+        else:
+            mw = self.sp_w.step(dt, 245.0, 30.5)
+            mh = self.sp_h.step(dt, 285.0, 33.0)
+            mr = self.sp_r.step(dt, 255.0, 31.0)
+            mm = self.sp_morph.step(dt, 260.0, 31.5)
         my = self.sp_app_y.step(dt, 190.0, 27.0)
 
+        # Micro-interaction springs
+        mtab = self.sp_tab_idx.step(dt, 310.0, 29.0)
+        mte = self.sp_tab_enter.step(dt, 260.0, 28.0)
+        msl = self.sp_slide_enter.step(dt, 230.0, 26.0)
+        mrz = self.sp_resize.step(dt, 280.0, 27.0)
+        mht = self.sp_heart.step(dt, 420.0, 19.0)
+        mpl = self.sp_play.step(dt, 380.0, 21.0)
+        mlt = self.sp_light.step(dt, 320.0, 29.0)
+        mori = self.sp_ori.step(dt, 320.0, 29.0)
+        mtg = False
+        for sp in self.sp_toggles:
+            if sp.step(dt, 340.0, 28.0):
+                mtg = True
+        mlf = False
+        for sp in self.sp_app_lifts:
+            if sp.step(dt, 310.0, 25.0):
+                mlf = True
+
+        mrip = False
+        if self.heart_ripple > 0.0:
+            self.heart_ripple += dt * 2.6
+            if self.heart_ripple >= 1.0:
+                self.heart_ripple = 0.0
+            else:
+                mrip = True
+
+        lyr_anim = (now < self._lyric_anim_until)
         pending = (self.hover_expand_at > 0 or self.hover_collapse_at > 0 or
-                   bool(self.toast.kind) or now < self.peek_until)
+                   bool(self.toast.kind) or now < self.peek_until or lyr_anim)
+        any_move = (mw or mh or mr or mm or my or mtab or mte or msl or mrz or
+                    mht or mpl or mlt or mori or mtg or mlf or mrip)
 
         self._render_now()
-        if not (mw or mh or mr or mm or my or eq_active or pending):
+        if not (any_move or eq_active or pending):
             self._stop_anim()
 
     def _tick_fast_250(self) -> None:
@@ -814,7 +883,17 @@ class IslandApp:
                     slides.append(3)
                 idx = (slides.index(self.idle_slide) + 1) % len(slides) if self.idle_slide in slides else 0
                 self.idle_slide = slides[idx]
+                self.sp_slide_enter.reset(0.0)
+                self.sp_slide_enter.target = 1.0
                 self._compute_targets()
+                self._start_anim()
+
+        # 6b. Trigger lyric float-in animation when the current lyric line advances
+        cur_lyr = self.media.lyrics.current_line if (self.media.has_media and self.media.lyrics.found) else ""
+        if cur_lyr != self._last_lyric_line:
+            self._last_lyric_line = cur_lyr
+            if cur_lyr and self.media.is_playing and (self.mode in ("compact", "peek") or (self.mode == "expanded" and self.tab == 0)):
+                self._lyric_anim_until = time.monotonic() + 0.35
                 self._start_anim()
 
         # 7. Refresh weather every 30 min
@@ -976,8 +1055,20 @@ class IslandApp:
         nidx = hit.index if hit else -1
         if nid != self.hover_id or nidx != self.hover_index:
             self.hover_id, self.hover_index = nid, nidx
+            need_anim = False
+            for i, sp in enumerate(self.sp_app_lifts):
+                t_val = 1.0 if (nid == "app_tile" and nidx == i) else 0.0
+                if sp.target != t_val:
+                    sp.target = t_val
+                    need_anim = True
+            p_tgt = 1.07 if nid == "media_toggle" else 1.0
+            if self.sp_play.target != p_tgt:
+                self.sp_play.target = p_tgt
+                need_anim = True
             self._apply_cursor()
-            if not self.anim_running:
+            if need_anim:
+                self._start_anim()
+            elif not self.anim_running:
                 self._render_now()
 
     def _on_mouse_leave(self) -> None:
@@ -985,8 +1076,18 @@ class IslandApp:
         self.hovering = False
         self.hover_expand_at = 0.0
         self.hover_id, self.hover_index = "", -1
+        need_anim = False
+        for sp in self.sp_app_lifts:
+            if sp.target != 0.0:
+                sp.target = 0.0
+                need_anim = True
+        if self.sp_play.target != 1.0:
+            self.sp_play.target = 1.0
+            need_anim = True
         if self.expanded and not self.pinned and not self.resize_mode and not self.resizing_edge and not self.dragging_vol and not self.dragging_pos:
             self.hover_collapse_at = time.monotonic() + 0.38
+            self._start_anim()
+        elif need_anim:
             self._start_anim()
         elif not self.anim_running:
             self._render_now()
@@ -1020,12 +1121,20 @@ class IslandApp:
 
         hid, idx = hit.hit_id, hit.index
         if hid == "tab":
-            self.tab = max(0, min(4, idx))
+            new_tab = max(0, min(4, idx))
+            if new_tab != self.tab:
+                self.tab_dir = 1 if new_tab > self.tab else -1
+                self.tab = new_tab
+                self.sp_tab_idx.target = float(new_tab)
+                self.sp_tab_enter.reset(0.0)
+                self.sp_tab_enter.target = 1.0
+                self._start_anim()
             self.apps_edit = False
         elif hid == "pin":
             self.pinned = not self.pinned
         elif hid == "resize_mode":
             self.resize_mode = not self.resize_mode
+            self.sp_resize.target = 1.0 if self.resize_mode else 0.0
             if self.resize_mode:
                 self.expanded = True
                 self.hover_collapse_at = 0.0
@@ -1076,6 +1185,10 @@ class IslandApp:
                 artist_snap = self.media.artist
                 self._pending_like_key = key
                 self._pending_like_title = title_snap
+                self.sp_heart.vel = 10.5
+                if key not in self._liked_keys:
+                    self.heart_ripple = 0.02
+                self._start_anim()
 
                 if self.spotify.is_connected():
                     # Optimistic instant UI flip (0ms feedback!) + single PUT/DELETE call in background
@@ -1101,16 +1214,29 @@ class IslandApp:
                         user32.PostMessageW(self.hwnd, WM_APP_LIKE_RESULT, code, 0)
                     self.tel.media_like_spotify_async(self.media.app_name, self.media.title, on_result=on_done)
         elif hid == "settings":
-            self.tab = 4 if self.tab == 5 else 5
+            new_tab = 4 if self.tab == 5 else 5
+            self.tab_dir = 1 if new_tab > self.tab else -1
+            self.tab = new_tab
+            if new_tab <= 4:
+                self.sp_tab_idx.target = float(new_tab)
+            self.sp_tab_enter.reset(0.0)
+            self.sp_tab_enter.target = 1.0
+            self._start_anim()
         elif hid == "toggle_light":
             self.cfg.light_mode = not self.cfg.light_mode
+            self.sp_light.target = 1.0 if self.cfg.light_mode else 0.0
             save_config(self.cfg)
+            self._start_anim()
         elif hid == "light_mode":
             self.cfg.light_mode = (idx == 1)
+            self.sp_light.target = 1.0 if self.cfg.light_mode else 0.0
             save_config(self.cfg)
+            self._start_anim()
         elif hid == "media_prev":
             self.tel.media_prev()
         elif hid == "media_toggle":
+            self.sp_play.vel = -4.2
+            self._start_anim()
             self.tel.media_play_pause()
         elif hid == "media_next":
             self.tel.media_next()
@@ -1197,6 +1323,7 @@ class IslandApp:
             new_ori = "vertical" if idx == 1 else "horizontal"
             if new_ori != self.cfg.orientation:
                 self.cfg.orientation = new_ori
+                self.sp_ori.target = 1.0 if new_ori == "vertical" else 0.0
                 self.cfg.position = "left_center" if new_ori == "vertical" else "top_center"
                 self.cfg.offset_x = 0
                 self.cfg.offset_y = 0
@@ -1223,10 +1350,13 @@ class IslandApp:
             if idx == 0:
                 self.cfg.launch_at_startup = not self.cfg.launch_at_startup
                 set_startup_enabled(self.cfg.launch_at_startup)
+                self.sp_toggles[0].target = 1.0 if self.cfg.launch_at_startup else 0.0
             elif idx == 1:
                 self.cfg.show_lyrics = not self.cfg.show_lyrics
+                self.sp_toggles[1].target = 1.0 if self.cfg.show_lyrics else 0.0
             elif idx == 2:
                 self.cfg.smart_app_offset = not self.cfg.smart_app_offset
+                self.sp_toggles[2].target = 1.0 if self.cfg.smart_app_offset else 0.0
                 if self.cfg.smart_app_offset:
                     if self.cfg.offset_y != 0:
                         self.cfg.offset_y = 0
@@ -1237,6 +1367,7 @@ class IslandApp:
                     self._start_anim()
             elif idx == 3:
                 self.cfg.hide_in_fullscreen = not self.cfg.hide_in_fullscreen
+                self.sp_toggles[3].target = 1.0 if self.cfg.hide_in_fullscreen else 0.0
             elif idx == 4:
                 order = ("thin", "hide", "normal")
                 cur = self.cfg.vscode_mode if self.cfg.vscode_mode in order else "thin"
@@ -1247,7 +1378,9 @@ class IslandApp:
                 nxt = not (self.cfg.net_toasts and self.cfg.hud_toasts)
                 self.cfg.net_toasts = nxt
                 self.cfg.hud_toasts = nxt
+                self.sp_toggles[5].target = 1.0 if nxt else 0.0
             save_config(self.cfg)
+            self._start_anim()
 
         self._render_now()
 
